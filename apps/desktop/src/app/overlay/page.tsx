@@ -9,7 +9,7 @@ import {
   type MouseEvent,
   type PointerEvent,
 } from "react";
-import { Copy, Edit3, Image, PanelLeftClose, PanelLeftOpen, PanelRightOpen, Trash2, X } from "lucide-react";
+import { Copy, Edit3, Image, PanelLeftClose, PanelLeftOpen, PanelRightOpen, X } from "lucide-react";
 import type { ShotHistoryEntry, ShotSettings } from "@atris-shot/shot-core";
 import { DEFAULT_SHOT_SETTINGS } from "@atris-shot/shot-core";
 import { Button } from "@/components/ui/button";
@@ -32,7 +32,6 @@ const overlayCopy = {
     collapse: "Collapse quick preview",
     copyImage: "Copy image",
     edit: "Edit screenshot",
-    deleteShot: "Delete screenshot permanently",
     dismiss: "Remove from quick preview",
     preview: "Screenshot preview",
   },
@@ -41,7 +40,6 @@ const overlayCopy = {
     collapse: "Hızlı önizlemeyi daralt",
     copyImage: "Görüntüyü kopyala",
     edit: "Ekran görüntüsünü düzenle",
-    deleteShot: "Ekran görüntüsünü kalıcı sil",
     dismiss: "Hızlı önizlemeden kaldır",
     preview: "Ekran görüntüsü önizlemesi",
   },
@@ -103,16 +101,21 @@ export default function OverlayPage({ onPreview }: OverlayPageProps = {}) {
   const [entries, setEntries] = useState<ShotHistoryEntry[]>([]);
   const [settings, setSettings] = useState<ShotSettings>(DEFAULT_SHOT_SETTINGS);
   const [presentation, setPresentation] = useState<PresentationState>("hidden");
-  const [transitioning, setTransitioning] = useState(false);
   const [manualPinned, setManualPinned] = useState(false);
   const dismissedEntryIdsRef = useRef<Set<string>>(readDismissedOverlayIds());
   const entriesRef = useRef(entries);
-  const transitionIdRef = useRef(0);
+  const settingsRef = useRef(settings);
+  const isPointerInsideRef = useRef(false);
+  const isDraggingRef = useRef(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     entriesRef.current = entries;
   }, [entries]);
+
+  useEffect(() => {
+    settingsRef.current = settings;
+  }, [settings]);
 
   const clearTimer = useCallback(() => {
     if (timerRef.current) clearTimeout(timerRef.current);
@@ -126,32 +129,33 @@ export default function OverlayPage({ onPreview }: OverlayPageProps = {}) {
 
   const scheduleAutoHide = useCallback(() => {
     clearTimer();
-    if (settings.overlayVisibilityMode === "always-visible" || manualPinned) return;
+    if (
+      isPointerInsideRef.current ||
+      settings.overlayVisibilityMode === "always-visible" ||
+      manualPinned ||
+      isDraggingRef.current
+    ) return;
     timerRef.current = setTimeout(() => {
       setPresentation(collapsedState());
       timerRef.current = null;
     }, AUTO_HIDE_DELAY_MS);
   }, [clearTimer, collapsedState, manualPinned, settings.overlayVisibilityMode]);
 
-  const revealForCapture = useCallback(() => {
+  const revealForCapture = useCallback((count = entriesRef.current.length) => {
     clearTimer();
     setManualPinned(false);
     setPresentation("expanded");
+    if (count > 0) {
+      void nativeRuntime
+        .setOverlayPresentation(count, "expanded", settingsRef.current.overlayCorner)
+        .catch(() => undefined);
+    }
   }, [clearTimer]);
 
   const dismissEntry = useCallback((id: string) => {
     const dismissedIds = dismissedEntryIdsRef.current;
     dismissedIds.add(id);
     persistDismissedOverlayIds(dismissedIds);
-    setEntries((current) => current.filter((entry) => entry.id !== id));
-  }, []);
-
-  const deleteEntryPermanently = useCallback(async (id: string) => {
-    try {
-      await nativeRuntime.deleteShot(id);
-    } catch {
-      // Fallback: dismiss from view
-    }
     setEntries((current) => current.filter((entry) => entry.id !== id));
   }, []);
 
@@ -167,24 +171,27 @@ export default function OverlayPage({ onPreview }: OverlayPageProps = {}) {
     const disposers: Array<() => void> = [];
     void nativeRuntime.onShotCaptured(({ kind, entry }) => {
       if (dismissedEntryIdsRef.current.has(entry.id)) return;
-      setEntries((current) => {
-        if (kind === "updated") {
-          if (!current.some((item) => item.id === entry.id)) return current;
-          return current.map((item) => (item.id === entry.id ? entry : item));
-        }
-        return upsertOverlayEntry(current, entry, dismissedEntryIdsRef.current);
-      });
-      revealForCapture();
+      const current = entriesRef.current;
+      const nextEntries =
+        kind === "updated"
+          ? current.some((item) => item.id === entry.id)
+            ? current.map((item) => (item.id === entry.id ? entry : item))
+            : current
+          : upsertOverlayEntry(current, entry, dismissedEntryIdsRef.current);
+      entriesRef.current = nextEntries;
+      setEntries(nextEntries);
+      revealForCapture(nextEntries.length);
     }).then((dispose) => disposers.push(dispose));
     void nativeRuntime.onResultOverlayOpened(() => {
-      if (entriesRef.current.length > 0) revealForCapture();
+      if (entriesRef.current.length > 0) revealForCapture(entriesRef.current.length);
     }).then((dispose) => disposers.push(dispose));
     void nativeRuntime.onResultOverlayToggleRequested(() => {
       clearTimer();
+      const collapsed = settingsRef.current.overlayVisibilityMode === "shortcut-only" ? "hidden" : "collapsed";
       setPresentation((current) => {
         if (current === "expanded") {
           setManualPinned(false);
-          return collapsedState();
+          return collapsed;
         }
         setManualPinned(true);
         return "expanded";
@@ -204,27 +211,17 @@ export default function OverlayPage({ onPreview }: OverlayPageProps = {}) {
       document.body.classList.remove("overlay-window");
       disposers.forEach((dispose) => dispose());
     };
-  }, [clearTimer, collapsedState, reloadSettings, revealForCapture]);
+  }, [clearTimer, reloadSettings, revealForCapture]);
 
   useEffect(() => {
     const state = entries.length ? presentation : "hidden";
-    const transitionId = ++transitionIdRef.current;
     if (state === "hidden") {
-      setTransitioning(false);
       void nativeRuntime.setOverlayPresentation(0, "hidden", settings.overlayCorner).catch(() => undefined);
       return;
     }
-    setTransitioning(true);
     void nativeRuntime
       .setOverlayPresentation(entries.length, state, settings.overlayCorner)
-      .then(() => {
-        window.requestAnimationFrame(() => {
-          if (transitionId === transitionIdRef.current) setTransitioning(false);
-        });
-      })
-      .catch(() => {
-        if (transitionId === transitionIdRef.current) setTransitioning(false);
-      });
+      .catch(() => undefined);
   }, [entries.length, presentation, settings.overlayCorner]);
 
   useEffect(() => {
@@ -232,57 +229,125 @@ export default function OverlayPage({ onPreview }: OverlayPageProps = {}) {
   }, [manualPinned, presentation, scheduleAutoHide, settings.overlayVisibilityMode]);
 
   useEffect(() => {
+    const handleWindowBlur = () => {
+      isPointerInsideRef.current = false;
+      isDraggingRef.current = false;
+      if (settings.overlayVisibilityMode !== "always-visible" && !manualPinned) {
+        scheduleAutoHide();
+      }
+    };
+    window.addEventListener("blur", handleWindowBlur);
+    return () => window.removeEventListener("blur", handleWindowBlur);
+  }, [manualPinned, scheduleAutoHide, settings.overlayVisibilityMode]);
+
+  useEffect(() => {
     clearTimer();
     setManualPinned(false);
     setPresentation(settings.overlayVisibilityMode === "always-visible" ? "expanded" : collapsedState());
   }, [clearTimer, collapsedState, settings.overlayVisibilityMode]);
 
-  const collapse = () => {
+  const collapse = useCallback(() => {
     clearTimer();
     setManualPinned(false);
     setPresentation(collapsedState());
-  };
+  }, [clearTimer, collapsedState]);
+
+  const collapseForEditor = useCallback(() => {
+    clearTimer();
+    setManualPinned(false);
+    const nextState = collapsedState();
+    setPresentation(nextState);
+    const count = entriesRef.current.length;
+    void nativeRuntime
+      .setOverlayPresentation(count, count > 0 ? nextState : "hidden", settingsRef.current.overlayCorner)
+      .catch(() => undefined);
+  }, [clearTimer, collapsedState]);
 
   const previewEntry = useCallback((entryId: string) => {
-    clearTimer();
-    setManualPinned(true);
     if (onPreview) {
+      clearTimer();
+      setManualPinned(false);
       onPreview(entryId);
       return;
     }
-    void nativeRuntime.openEditorWindow(entryId, "preview").catch(() => {
-      setManualPinned(false);
-    });
-  }, [clearTimer, onPreview]);
+    collapseForEditor();
+    void nativeRuntime.openEditorWindow(entryId, "preview").catch(() => undefined);
+  }, [clearTimer, collapseForEditor, onPreview]);
+
+  const editEntry = useCallback((entryId: string) => {
+    collapseForEditor();
+    void nativeRuntime.openEditorWindow(entryId).catch(() => undefined);
+  }, [collapseForEditor]);
+
+  const handleDragStateChange = useCallback((dragging: boolean) => {
+    isDraggingRef.current = dragging;
+  }, []);
+
+  const handlePointerInteractionEnd = useCallback(() => {
+    if (!isPointerInsideRef.current) {
+      scheduleAutoHide();
+    }
+  }, [scheduleAutoHide]);
 
   if (presentation === "hidden") return null;
 
   if (presentation === "collapsed") {
+    const isRightEdge = settings.overlayCorner.endsWith("right");
+    const ChevronIcon = isRightEdge ? PanelLeftOpen : PanelRightOpen;
     return (
       <main
-        className="fixed inset-0 h-full w-full bg-transparent select-none cursor-default"
+        className="fixed inset-0 flex h-full w-full items-center justify-center bg-transparent select-none"
         onMouseEnter={() => {
+          isPointerInsideRef.current = true;
           clearTimer();
           setPresentation("expanded");
         }}
-      />
+      >
+        <button
+          type="button"
+          onClick={() => {
+            clearTimer();
+            setPresentation("expanded");
+          }}
+          aria-label={text.open}
+          title={text.open}
+          className="relative flex h-14 w-6 flex-col items-center justify-center gap-1 rounded-full border border-border/75 bg-popover/95 text-foreground shadow-md shadow-black/25 ring-1 ring-inset ring-white/10 transition-transform duration-150 hover:scale-105 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <ChevronIcon className="h-3.5 w-3.5 text-muted-foreground" />
+          {entries.length > 0 && (
+            <span className="flex h-4 min-w-4 items-center justify-center rounded-full bg-primary px-1 text-[10px] font-semibold leading-none text-primary-foreground">
+              {entries.length}
+            </span>
+          )}
+        </button>
+      </main>
     );
   }
 
   return (
     <main
-      className={`flex min-h-screen w-full items-end bg-transparent p-2 transition-opacity duration-200 ease-out motion-reduce:transition-none ${transitioning ? "pointer-events-none opacity-0" : "opacity-100"}`}
-      onMouseEnter={clearTimer}
+      className="flex min-h-screen w-full items-end bg-transparent p-3"
+      onMouseEnter={() => {
+        isPointerInsideRef.current = true;
+        clearTimer();
+      }}
       onMouseLeave={() => {
-        if (manualPinned || settings.overlayVisibilityMode === "always-visible") return;
+        isPointerInsideRef.current = false;
+        if (manualPinned || settings.overlayVisibilityMode === "always-visible" || isDraggingRef.current) return;
         clearTimer();
         timerRef.current = setTimeout(() => setPresentation(collapsedState()), POINTER_LEAVE_DELAY_MS);
       }}
       onMouseDown={(event) => {
-        if (!(event.target as HTMLElement).closest("button,[data-shot-drag]")) void nativeRuntime.startDragging();
+        if (!(event.target as HTMLElement).closest("button,[data-shot-drag]")) {
+          isDraggingRef.current = true;
+          void nativeRuntime.startDragging().finally(() => {
+            isDraggingRef.current = false;
+            if (!isPointerInsideRef.current) scheduleAutoHide();
+          });
+        }
       }}
     >
-      <div className="flex max-h-full w-full flex-col gap-3 justify-end overflow-hidden">
+      <div className="flex max-h-full w-full flex-col gap-3 justify-end overflow-visible">
         {entries.map((entry) => (
           <OverlayCard
             key={entry.id}
@@ -290,8 +355,10 @@ export default function OverlayPage({ onPreview }: OverlayPageProps = {}) {
             text={text}
             onCollapse={collapse}
             onDismiss={() => dismissEntry(entry.id)}
-            onDelete={() => void deleteEntryPermanently(entry.id)}
+            onEdit={editEntry}
             onPreview={previewEntry}
+            onDragStateChange={handleDragStateChange}
+            onPointerInteractionEnd={handlePointerInteractionEnd}
           />
         ))}
       </div>
@@ -299,13 +366,24 @@ export default function OverlayPage({ onPreview }: OverlayPageProps = {}) {
   );
 }
 
-function OverlayCard({ entry, text, onCollapse, onDismiss, onDelete, onPreview }: {
+function OverlayCard({
+  entry,
+  text,
+  onCollapse,
+  onDismiss,
+  onEdit,
+  onPreview,
+  onDragStateChange,
+  onPointerInteractionEnd,
+}: {
   entry: ShotHistoryEntry;
   text: (typeof overlayCopy)["en"] | (typeof overlayCopy)["tr"];
   onCollapse: () => void;
   onDismiss: () => void;
-  onDelete: () => void;
+  onEdit: (entryId: string) => void;
   onPreview: (entryId: string) => void;
+  onDragStateChange: (dragging: boolean) => void;
+  onPointerInteractionEnd: () => void;
 }) {
   const [previewUrl, setPreviewUrl] = useState("");
   const [nativeDragFailed, setNativeDragFailed] = useState(false);
@@ -320,6 +398,14 @@ function OverlayCard({ entry, text, onCollapse, onDismiss, onDelete, onPreview }
   const displayPath = formatPathForDisplay(shotPath);
 
   useEffect(() => {
+    const clearPointer = () => {
+      pointerRef.current = null;
+    };
+    window.addEventListener("blur", clearPointer);
+    return () => window.removeEventListener("blur", clearPointer);
+  }, []);
+
+  useEffect(() => {
     let cancelled = false;
     setPreviewUrl("");
     void getShotImageDataUrl(shotPath, entry.editRevision, "high").then((url) => {
@@ -330,18 +416,19 @@ function OverlayCard({ entry, text, onCollapse, onDismiss, onDelete, onPreview }
     };
   }, [shotPath, entry.editRevision]);
 
-  const requestEdit = async () => {
-    await nativeRuntime.openEditorWindow(entry.id);
-    await nativeRuntime.hideOverlay();
-  };
-
   const startNativeDrag = () => {
     if (!isNativeRuntime() || nativeDragFailed || !previewUrl) return;
+    onDragStateChange(true);
     void nativeRuntime.startShotDrag(displayPath, previewUrl)
       .then((result) => {
         if (result === "Dropped") onDismiss();
       })
-      .catch(() => setNativeDragFailed(true));
+      .catch(() => setNativeDragFailed(true))
+      .finally(() => {
+        pointerRef.current = null;
+        onDragStateChange(false);
+        onPointerInteractionEnd();
+      });
   };
 
   const onPointerDown = (event: PointerEvent<HTMLElement>) => {
@@ -373,9 +460,13 @@ function OverlayCard({ entry, text, onCollapse, onDismiss, onDelete, onPreview }
   const onPointerUp = (event: PointerEvent<HTMLElement>) => {
     const pointer = pointerRef.current;
     if (!pointer || pointer.pointerId !== event.pointerId) return;
+    const wasDragging = pointer.dragging;
     pointerRef.current = null;
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+    if (!wasDragging) {
+      onPointerInteractionEnd();
     }
   };
 
@@ -438,26 +529,31 @@ function OverlayCard({ entry, text, onCollapse, onDismiss, onDelete, onPreview }
       role="button"
       tabIndex={0}
       aria-label={text.preview}
-      className="group relative isolate h-[175px] w-[250px] shrink-0 cursor-copy overflow-hidden rounded-lg border border-white/15 bg-black/90 shadow-xl shadow-black/30 focus-within:ring-2 focus-within:ring-ring transition-all duration-300 ease-out hover:scale-[1.01] animate-in fade-in slide-in-from-bottom-3"
+      className="group relative isolate h-[175px] w-[250px] shrink-0 cursor-copy overflow-hidden rounded-xl border border-border/75 bg-card/95 shadow-md shadow-black/25 ring-1 ring-inset ring-white/10 dark:ring-white/10 focus-within:ring-2 focus-within:ring-ring transition-transform duration-200 ease-out hover:scale-[1.01]"
       title={displayPath}
     >
       {previewUrl ? (
         <img
           src={previewUrl}
           alt={text.preview}
-          className="block h-full w-full select-none object-fill object-cover object-center transition-transform duration-300 ease-out group-hover:scale-105"
+          className="block h-full w-full select-none object-cover object-center transition-transform duration-300 ease-out group-hover:scale-105"
           decoding="async"
           draggable={false}
         />
       ) : (
-        <div className="grid h-full place-items-center rounded-lg bg-muted/75"><Image className="h-7 w-7 text-muted-foreground" /></div>
+        <div className="grid h-full place-items-center bg-muted/90"><Image className="h-7 w-7 text-muted-foreground" /></div>
       )}
-      <div className="absolute right-2 top-2 flex gap-1 rounded-full border border-border/60 bg-background/88 p-1 opacity-0 shadow-lg backdrop-blur-md transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
-        <Button size="icon" variant="ghost" className="h-7 w-7" aria-label={text.copyImage} title={text.copyImage} onClick={() => void nativeRuntime.copyShotImage(entry.id)}><Copy className="h-3.5 w-3.5" /></Button>
-        <Button size="icon" variant="ghost" className="h-7 w-7" aria-label={text.edit} title={text.edit} onClick={() => void requestEdit()}><Edit3 className="h-3.5 w-3.5" /></Button>
-        <Button size="icon" variant="ghost" className="h-7 w-7 text-destructive hover:text-destructive" aria-label={text.deleteShot} title={text.deleteShot} onClick={onDelete}><Trash2 className="h-3.5 w-3.5" /></Button>
-        <Button size="icon" variant="ghost" className="h-7 w-7" aria-label={text.collapse} title={text.collapse} onClick={onCollapse}><PanelLeftClose className="h-3.5 w-3.5" /></Button>
-        <Button size="icon" variant="ghost" className="h-7 w-7" aria-label={text.dismiss} title={text.dismiss} onClick={onDismiss}><X className="h-3.5 w-3.5" /></Button>
+      <div className="pointer-events-none absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-black/75 via-black/35 to-transparent opacity-0 transition-opacity duration-200 group-hover:opacity-100 group-focus-within:opacity-100" />
+      <div className="absolute inset-x-0 bottom-0 flex items-center justify-between gap-2 px-2.5 pb-2 pt-4 opacity-0 transition-opacity duration-200 group-hover:opacity-100 group-focus-within:opacity-100">
+        <span className="pointer-events-none truncate rounded bg-black/55 px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-white/90">
+          {entry.width}×{entry.height}
+        </span>
+        <div className="flex gap-0.5 rounded-full border border-border/75 bg-popover/95 p-0.5 shadow-md ring-1 ring-inset ring-white/10">
+          <Button size="icon" variant="ghost" className="h-7 w-7" aria-label={text.copyImage} title={text.copyImage} onClick={() => void nativeRuntime.copyShotImage(entry.id)}><Copy className="h-3.5 w-3.5" /></Button>
+          <Button size="icon" variant="ghost" className="h-7 w-7" aria-label={text.edit} title={text.edit} onClick={() => onEdit(entry.id)}><Edit3 className="h-3.5 w-3.5" /></Button>
+          <Button size="icon" variant="ghost" className="h-7 w-7" aria-label={text.collapse} title={text.collapse} onClick={onCollapse}><PanelLeftClose className="h-3.5 w-3.5" /></Button>
+          <Button size="icon" variant="ghost" className="h-7 w-7" aria-label={text.dismiss} title={text.dismiss} onClick={onDismiss}><X className="h-3.5 w-3.5" /></Button>
+        </div>
       </div>
     </article>
   );

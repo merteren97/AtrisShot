@@ -406,7 +406,7 @@ export function ShotWorkspace({ session, onLogout }: { session: ShotSession; onL
   }, [onLogout]);
 
   return (
-    <main className="flex h-screen min-h-0 flex-col overflow-hidden bg-background">
+    <main className="flex h-full min-h-0 flex-col overflow-hidden bg-background">
       <header className="flex h-14 shrink-0 items-center justify-between border-b bg-card px-4">
         <div className="flex min-w-0 items-center gap-3">
           {settingsOpen ? (
@@ -632,7 +632,7 @@ function HistoryWorkspace({
 
             <Card className="min-h-0">
               <CardContent className="grid gap-4 p-4 xl:grid-cols-[minmax(0,1fr)_280px]">
-                <div className="relative flex min-h-[280px] max-h-[calc(100vh-15rem)] items-center justify-center overflow-hidden rounded-lg border bg-muted/30 p-3">
+                <div className="relative flex min-h-[280px] max-h-[calc(100vh-17.5rem)] items-center justify-center overflow-hidden rounded-lg border bg-muted/30 p-3">
                   {selectedMissing ? (
                     <div className="text-center">
                       <Image className="mx-auto h-10 w-10 text-muted-foreground" />
