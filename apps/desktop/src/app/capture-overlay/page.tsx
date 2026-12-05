@@ -173,7 +173,14 @@ export default function CaptureOverlayPage() {
         setTopologyReady(false);
         setError(String(reason));
       });
-    void loadDesktopSettings().then(setSettings).catch(() => undefined);
+    const reloadSettings = () => {
+      void loadDesktopSettings().then(setSettings).catch(() => undefined);
+    };
+    reloadSettings();
+    let unlistenSettings: (() => void) | undefined;
+    void nativeRuntime.onDesktopSettingsChanged(reloadSettings).then((dispose) => {
+      unlistenSettings = dispose;
+    });
     let unlistenOpened: (() => void) | undefined;
     void nativeRuntime.onCaptureOverlayOpened((payload: CaptureOverlayOpenedPayload) => {
       topologySequenceRef.current += 1;
@@ -198,6 +205,7 @@ export default function CaptureOverlayPage() {
       document.documentElement.classList.remove("overlay-window");
       document.body.classList.remove("overlay-window");
       unlistenOpened?.();
+      unlistenSettings?.();
       window.removeEventListener("resize", updateViewport);
       if (lookupRef.current.timer) window.clearTimeout(lookupRef.current.timer);
     };
