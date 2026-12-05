@@ -1251,6 +1251,38 @@ fn list_shot_history(
     Ok(entries.clone())
 }
 
+fn overlay_stack_count_from_store(store: &ShotStore) -> u32 {
+    store
+        .entries
+        .lock()
+        .ok()
+        .map(|entries| entries.len() as u32)
+        .unwrap_or(1)
+        .clamp(1, 5)
+}
+
+fn record_captured_entry_in_store(
+    store: &ShotStore,
+    entry: ShotHistoryEntry,
+    limit: usize,
+    initial_disk_entries: Option<Vec<ShotHistoryEntry>>,
+) -> Result<(Vec<ShotHistoryEntry>, Vec<ShotHistoryEntry>, u32), String> {
+    let mut entries = store
+        .entries
+        .lock()
+        .map_err(|_| "Shot history state is unavailable.".to_string())?;
+    if entries.is_empty() {
+        if let Some(disk_entries) = initial_disk_entries {
+            *entries = disk_entries;
+        }
+    }
+    entries.insert(0, entry);
+    let pruned = prune_entries_to_limit(&mut entries, limit);
+    let snapshot = entries.clone();
+    let overlay_count = (snapshot.len() as u32).clamp(1, 5);
+    Ok((snapshot, pruned, overlay_count))
+}
+
 #[tauri::command]
 fn capture_shot(
     app: AppHandle,
@@ -1385,14 +1417,20 @@ fn capture_shot(
         edit_revision: 0,
         annotations: Vec::new(),
     };
-    let mut entries = store
+    let disk_entries = if store
         .entries
         .lock()
-        .map_err(|_| "Shot history state is unavailable.".to_string())?;
-    entries.insert(0, entry.clone());
+        .map_err(|_| "Shot history state is unavailable.".to_string())?
+        .is_empty()
+    {
+        Some(load_history_from_disk(&app))
+    } else {
+        None
+    };
     let limit = normalized_history_limit(request.history_limit);
-    let pruned = prune_entries_to_limit(&mut entries, limit);
-    persist_history(&app, &entries)?;
+    let (persisted_entries, pruned, _) =
+        record_captured_entry_in_store(&store, entry.clone(), limit, disk_entries)?;
+    persist_history(&app, &persisted_entries)?;
     for p in &pruned {
         let _ = app.emit("shot-deleted", serde_json::json!({ "id": p.id }));
     }
@@ -1441,8 +1479,10 @@ fn delete_shot(
     }
     remove_history_entry(&mut entries, &id);
     persist_history(&app, &entries)?;
+    let remaining = entries.clone();
+    drop(entries);
     let _ = app.emit("shot-deleted", serde_json::json!({ "id": id }));
-    Ok(entries.clone())
+    Ok(remaining)
 }
 
 #[tauri::command]
@@ -1519,10 +1559,12 @@ fn prune_shot_history(
     let norm_limit = normalized_history_limit(Some(limit));
     let pruned = prune_entries_to_limit(&mut entries, norm_limit);
     persist_history(&app, &entries)?;
+    let remaining = entries.clone();
+    drop(entries);
     for p in &pruned {
         let _ = app.emit("shot-deleted", serde_json::json!({ "id": p.id }));
     }
-    Ok(entries.clone())
+    Ok(remaining)
 }
 
 #[tauri::command]
@@ -1581,6 +1623,7 @@ fn apply_annotations(
     entry.thumbnail_path = thumbnail_path.map(|path| display_path(&path));
     let next = entry.clone();
     persist_history(&app, &entries)?;
+    drop(entries);
     let _ = app.emit(
         "shot-captured",
         ShotHistoryEvent {
@@ -2002,15 +2045,8 @@ fn show_overlay(app: AppHandle, overlay_corner: Option<String>) {
         let corner = overlay_corner.as_deref().unwrap_or("bottom-left");
         let count = app
             .try_state::<ShotStore>()
-            .and_then(|store| {
-                store
-                    .entries
-                    .lock()
-                    .ok()
-                    .map(|entries| entries.len() as u32)
-            })
-            .unwrap_or(1)
-            .clamp(1, 5);
+            .map(|store| overlay_stack_count_from_store(&store))
+            .unwrap_or(1);
         let max_h = overlay_max_height(&app);
         let target_height = f64::from(overlay_expanded_height(count, max_h));
         let target_size = overlay_target_size(
@@ -2999,6 +3035,68 @@ mod tests {
         assert_eq!(thumbnail.parent().unwrap().file_name().unwrap(), "_preview");
         assert!(fs::metadata(&thumbnail).expect("thumbnail metadata").len() > 0);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn capture_record_does_not_deadlock_with_overlay_stack_count_lookup() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let store = ShotStore::default();
+            let entry = sample_history_entry("shot-1");
+            let result = record_captured_entry_in_store(&store, entry, 10, None)
+                .map(|(_, _, count)| (count, overlay_stack_count_from_store(&store)));
+            let _ = tx.send(result);
+        });
+        let (recorded_count, overlay_count) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("recording captured entry and reading overlay count must not deadlock")
+            .expect("store record must succeed");
+        assert_eq!(recorded_count, 1);
+        assert_eq!(overlay_count, 1);
+    }
+
+    #[test]
+    fn capture_record_preserves_disk_history_and_clamps_overlay_count() {
+        let store = ShotStore::default();
+        let initial = (1..=6)
+            .map(|idx| sample_history_entry(&format!("disk-{idx}")))
+            .collect::<Vec<_>>();
+        let (snapshot, pruned, recorded_count) = record_captured_entry_in_store(
+            &store,
+            sample_history_entry("new-shot"),
+            5,
+            Some(initial),
+        )
+        .expect("record with disk history");
+        assert_eq!(snapshot.len(), 5);
+        assert_eq!(snapshot[0].id, "new-shot");
+        assert_eq!(pruned.len(), 2);
+        assert_eq!(recorded_count, 5);
+        assert_eq!(overlay_stack_count_from_store(&store), 5);
+    }
+
+    #[test]
+    fn custom_save_folder_capture_path_round_trip() {
+        let id = now_id();
+        let custom_root = std::env::temp_dir().join(format!("atrisshot-custom-save-{id}"));
+        let resolved = validate_custom_save_folder(custom_root.to_str().expect("utf8 temp path"))
+            .expect("validate custom save folder");
+        let shot_path = resolved.join(format!("atrisshot-{id}.png"));
+        let mut image = RgbaImage::new(64, 64);
+        for pixel in image.pixels_mut() {
+            *pixel = Rgba([30, 90, 140, 255]);
+        }
+        image.save(&shot_path).expect("save shot to custom folder");
+        let thumb_path = write_thumbnail(&shot_path, &id).expect("write custom thumbnail");
+        let mut entry = sample_history_entry(&id);
+        entry.original_path = display_path(&shot_path);
+        entry.thumbnail_path = Some(display_path(&thumb_path));
+        let tracked = history_entry_file_paths(&entry);
+        assert!(tracked
+            .iter()
+            .any(|p| p.ends_with(format!("atrisshot-{id}.png"))));
+        assert!(thumb_path.exists());
+        let _ = fs::remove_dir_all(custom_root);
     }
 
     fn sample_history_entry(id: &str) -> ShotHistoryEntry {
