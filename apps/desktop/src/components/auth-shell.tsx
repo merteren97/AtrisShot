@@ -8,6 +8,7 @@ import { ShotWorkspace } from "@/components/shot-workspace";
 import { useAuthSession } from "@/hooks/use-auth-session";
 import { useUiPreferences } from "@/lib/ui-preferences";
 import { AtrisShotMark } from "@/components/brand/atris-shot-mark";
+import { AppTitlebar } from "@/components/app-titlebar";
 import { LanguagePicker } from "@/components/language-picker";
 
 const REMEMBER_SESSION_KEY = "atrisshot-remember-session";
@@ -19,28 +20,12 @@ export function AuthShell() {
   const [rememberSession, setRememberSession] = useState(true);
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
-  const { t } = useUiPreferences();
+  const { t, locale } = useUiPreferences();
 
   useEffect(() => {
     localStorage.setItem("atrisshot-onboarding-complete", "true");
     setRememberSession(localStorage.getItem(REMEMBER_SESSION_KEY) !== "false");
   }, []);
-
-  if (auth.checking) {
-    return (
-      <main className="flex min-h-screen items-center justify-center bg-background">
-        <div className="flex items-center gap-3 text-sm text-muted-foreground">
-          <LoaderCircle className="h-5 w-5 animate-spin" /> {t("checkingSession")}
-        </div>
-      </main>
-    );
-  }
-
-  if (auth.state === "authorized") {
-    return <div className="flex h-full min-h-0 flex-col">{auth.session.appAccess?.announcement && <p role="status" className="border-b px-4 py-2 text-sm">{auth.session.appAccess.announcement}</p>}<div className="min-h-0 flex-1"><ShotWorkspace session={auth.session} onLogout={() => void auth.logout()} /></div></div>;
-  }
-
-  if (auth.session.user && auth.session.appAccess?.allowed === false) return <main className="flex min-h-screen flex-col items-center justify-center gap-4 bg-background p-6 text-center"><h1 className="text-xl font-semibold">Premium üyelik gerekiyor</h1><p>{auth.session.appAccess.announcement || "AtrisShot erişimi için aktif Premium üyelik gerekiyor."}</p><Button onClick={() => void auth.logout()}>Hesaptan çık</Button></main>;
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -55,8 +40,51 @@ export function AuthShell() {
     }
   };
 
-  return (
-    <main className="grid min-h-screen bg-background lg:grid-cols-[1fr_520px]">
+  const isAuthorized = !auth.checking && auth.state === "authorized";
+
+  let content: React.ReactNode;
+
+  if (auth.checking) {
+    content = (
+      <main className="flex h-full items-center justify-center bg-background">
+        <div className="flex items-center gap-3 text-sm text-muted-foreground">
+          <LoaderCircle className="h-5 w-5 animate-spin" /> {t("checkingSession")}
+        </div>
+      </main>
+    );
+  } else if (isAuthorized) {
+    content = (
+      <div className="flex h-full min-h-0 flex-col">
+        {auth.session.appAccess?.announcement && (
+          <p role="status" className="border-b px-4 py-2 text-sm">
+            {auth.session.appAccess.announcement}
+          </p>
+        )}
+        <div className="min-h-0 flex-1">
+          <ShotWorkspace session={auth.session} onLogout={() => void auth.logout()} />
+        </div>
+      </div>
+    );
+  } else if (auth.session.user && auth.session.appAccess?.allowed === false) {
+    content = (
+      <main className="flex h-full flex-col items-center justify-center gap-4 bg-background p-6 text-center">
+        <h1 className="text-xl font-semibold">
+          {locale === "tr" ? "Premium üyelik gerekiyor" : "Premium membership required"}
+        </h1>
+        <p>
+          {auth.session.appAccess.announcement ||
+            (locale === "tr"
+              ? "AtrisShot erişimi için aktif Premium üyelik gerekiyor."
+              : "An active Premium membership is required to access AtrisShot.")}
+        </p>
+        <Button onClick={() => void auth.logout()}>
+          {locale === "tr" ? "Hesaptan çık" : "Sign out"}
+        </Button>
+      </main>
+    );
+  } else {
+    content = (
+      <main className="grid h-full min-h-0 bg-background lg:grid-cols-[1fr_520px]">
       <section className="hidden border-r bg-card p-12 lg:flex lg:flex-col lg:justify-between">
         <div className="flex items-center gap-3">
           <AtrisShotMark className="h-10 w-10 rounded-xl" />
@@ -130,5 +158,15 @@ export function AuthShell() {
         </Card>
       </section>
     </main>
+    );
+  }
+
+  return (
+    <div className="flex h-screen flex-col overflow-hidden bg-background">
+      <AppTitlebar title="AtrisShot" />
+      <div className={isAuthorized ? "min-h-0 flex-1 overflow-hidden" : "min-h-0 flex-1 overflow-y-auto"}>
+        {content}
+      </div>
+    </div>
   );
 }

@@ -556,11 +556,18 @@ fn hide_internal_windows_for_capture(app: &AppHandle) {
 }
 
 fn restore_internal_windows_after_capture(app: &AppHandle) {
+    restore_internal_windows_after_capture_inner(app, true);
+}
+
+fn restore_internal_windows_after_capture_inner(app: &AppHandle, include_overlay: bool) {
     let labels = capture_hidden_windows_store()
         .lock()
         .map(|mut hidden_labels| std::mem::take(&mut *hidden_labels))
         .unwrap_or_default();
     for label in labels {
+        if !include_overlay && label == "overlay" {
+            continue;
+        }
         if let Some(window) = app.get_webview_window(&label) {
             let _ = window.show();
         }
@@ -1335,10 +1342,13 @@ fn capture_shot(
     ));
 
     let image_result = capture_virtual_region(&captured_region);
-    restore_internal_windows_after_capture(&app);
     let image = match image_result {
-        Ok(image) => image,
+        Ok(image) => {
+            restore_internal_windows_after_capture_inner(&app, false);
+            image
+        }
         Err(error) => {
+            restore_internal_windows_after_capture(&app);
             let _ = app.emit(
                 "capture-unavailable",
                 CaptureUnavailable {
@@ -1846,7 +1856,7 @@ fn overlay_target_size(width: f64, height: f64, scale_factor: f64) -> PhysicalSi
 
 const OVERLAY_CARD_WIDTH: f64 = 250.0;
 const OVERLAY_CARD_HEIGHT: u32 = 175;
-const OVERLAY_CONTENT_PADDING: u32 = 16;
+const OVERLAY_CONTENT_PADDING: u32 = 24;
 const OVERLAY_CARD_GAP: u32 = 12;
 const OVERLAY_WINDOW_WIDTH: f64 = OVERLAY_CARD_WIDTH + OVERLAY_CONTENT_PADDING as f64;
 
@@ -1954,7 +1964,7 @@ fn set_overlay_presentation(
 
     let max_h = overlay_max_height(&app);
     let (width, height) = if state == "collapsed" {
-        (32.0, 64.0)
+        (36.0, 72.0)
     } else {
         (
             OVERLAY_WINDOW_WIDTH,
@@ -1989,11 +1999,30 @@ fn set_overlay_stack_size(app: AppHandle, item_count: u32, overlay_corner: Optio
 fn show_overlay(app: AppHandle, overlay_corner: Option<String>) {
     configure_capture_exclusion(&app);
     if let Some(window) = app.get_webview_window("overlay") {
-        position_overlay_window(
-            &app,
-            overlay_corner.as_deref().unwrap_or("bottom-left"),
-            None,
+        let corner = overlay_corner.as_deref().unwrap_or("bottom-left");
+        let count = app
+            .try_state::<ShotStore>()
+            .and_then(|store| {
+                store
+                    .entries
+                    .lock()
+                    .ok()
+                    .map(|entries| entries.len() as u32)
+            })
+            .unwrap_or(1)
+            .clamp(1, 5);
+        let max_h = overlay_max_height(&app);
+        let target_height = f64::from(overlay_expanded_height(count, max_h));
+        let target_size = overlay_target_size(
+            OVERLAY_WINDOW_WIDTH,
+            target_height,
+            window.scale_factor().unwrap_or(1.0),
         );
+        let _ = window.set_size(Size::Logical(LogicalSize::new(
+            OVERLAY_WINDOW_WIDTH,
+            target_height,
+        )));
+        position_overlay_window(&app, corner, Some(target_size));
         let _ = window.set_always_on_top(true);
         let _ = app.emit("result-overlay-opened", ());
         let _ = window.show();
@@ -2765,11 +2794,11 @@ mod tests {
     #[test]
     fn expanded_overlay_height_matches_card_stack_and_max_height() {
         assert_eq!(OVERLAY_CARD_WIDTH, 250.0);
-        assert_eq!(overlay_expanded_height(0, 1_000), 191);
-        assert_eq!(overlay_expanded_height(1, 1_000), 191);
-        assert_eq!(overlay_expanded_height(2, 1_000), 378);
-        assert_eq!(overlay_expanded_height(5, 1_000), 939);
-        assert_eq!(overlay_expanded_height(6, 2_000), 1126);
+        assert_eq!(overlay_expanded_height(0, 1_000), 199);
+        assert_eq!(overlay_expanded_height(1, 1_000), 199);
+        assert_eq!(overlay_expanded_height(2, 1_000), 386);
+        assert_eq!(overlay_expanded_height(5, 1_000), 947);
+        assert_eq!(overlay_expanded_height(6, 2_000), 1134);
         assert_eq!(overlay_expanded_height(5, 500), 500);
     }
 

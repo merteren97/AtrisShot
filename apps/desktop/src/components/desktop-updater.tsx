@@ -75,7 +75,7 @@ export function DesktopUpdater() {
   if (state === "idle") return null;
 
   return (
-    <aside className="fixed inset-x-4 top-4 z-[100] mx-auto max-w-xl rounded-xl border bg-card/95 p-4 text-card-foreground shadow-2xl backdrop-blur-xl">
+    <aside className="fixed inset-x-4 top-12 z-[100] mx-auto max-w-xl rounded-xl border bg-card/95 p-4 text-card-foreground shadow-2xl backdrop-blur-xl">
       <div className="flex items-start gap-3">
         <div className="grid h-10 w-10 shrink-0 place-items-center rounded-lg bg-primary/10 text-primary">
           {state === "downloading" || state === "installing" ? (
