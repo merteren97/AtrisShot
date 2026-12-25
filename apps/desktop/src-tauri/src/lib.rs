@@ -993,7 +993,9 @@ fn configure_capture_exclusion(app: &AppHandle) {
 fn clear_capture_exclusion(app: &AppHandle) {
     for label in ["main", "editor", "overlay", "capture"] {
         if let Some(window) = app.get_webview_window(label) {
-            set_window_capture_exclusion(&window, false);
+            if window.is_visible().unwrap_or(false) {
+                set_window_capture_exclusion(&window, false);
+            }
         }
     }
 }
@@ -3431,6 +3433,9 @@ fn center_window(window: &tauri::WebviewWindow, app: &AppHandle) {
 #[tauri::command]
 fn open_editor_window(app: AppHandle, id: String, mode: Option<EditorMode>) {
     if let Some(window) = app.get_webview_window("editor") {
+        set_window_capture_exclusion(&window, false);
+        let webview: &tauri::Webview = window.as_ref();
+        let _ = webview.show();
         center_window(&window, &app);
         let _ = window.show();
         center_window(&window, &app);
@@ -3448,6 +3453,8 @@ fn open_editor_window(app: AppHandle, id: String, mode: Option<EditorMode>) {
 #[tauri::command]
 fn hide_editor_window(app: AppHandle) {
     if let Some(window) = app.get_webview_window("editor") {
+        let webview: &tauri::Webview = window.as_ref();
+        let _ = webview.hide();
         let _ = window.hide();
     }
 }
@@ -3530,6 +3537,15 @@ pub fn run() {
         .manage(RegisteredShortcuts::default())
         .manage(auth::AccessGate::default())
         .setup(|app| {
+            for label in ["editor", "overlay", "capture"] {
+                if let Some(window) = app.get_webview_window(label) {
+                    if label == "editor" {
+                        let webview: &tauri::Webview = window.as_ref();
+                        let _ = webview.hide();
+                    }
+                    let _ = window.hide();
+                }
+            }
             clear_capture_exclusion(app.handle());
             spawn_overlay_edge_watcher(app.handle().clone());
             if let (Some(window), Some(icon)) =
@@ -3537,6 +3553,7 @@ pub fn run() {
             {
                 let _ = window.set_icon(icon.clone());
                 ensure_window_on_screen(&window);
+                let _ = window.set_focus();
             }
             let saved_settings_path = settings_path(app.handle()).ok();
             let startup_shortcut = saved_settings_path
@@ -3653,7 +3670,11 @@ pub fn run() {
             if matches!(window.label(), "main" | "editor") {
                 if let WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
-                    let _ = window.hide();
+                    if window.label() == "editor" {
+                        hide_editor_window(window.app_handle().clone());
+                    } else {
+                        let _ = window.hide();
+                    }
                 }
             }
         })
