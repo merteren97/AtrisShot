@@ -31,6 +31,8 @@
     "allow-show-overlay",
     "allow-set-overlay-stack-size",
     "allow-set-overlay-presentation",
+    "allow-reposition-overlay",
+    "allow-get-overlay-metrics",
     "allow-hide-overlay",
     "allow-toggle-overlay",
     "allow-show-capture-overlay",
@@ -39,6 +41,7 @@
     "allow-open-editor-window",
     "allow-hide-editor-window",
     "allow-set-tray-locale",
-    "allow-restart-application"
+    "allow-restart-application",
+    "allow-prune-shot-history"
   ]
 }

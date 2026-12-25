@@ -8,6 +8,8 @@
     "allow-capture-shot",
     "allow-window-target-at-cursor",
     "allow-show-capture-overlay",
+    "allow-refresh-capture-overlay",
+    "allow-get-frozen-capture-frame",
     "allow-hide-capture-overlay",
     "allow-set-tray-locale"
   ]

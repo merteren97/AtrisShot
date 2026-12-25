@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent } from "react";
-import { Crop, Image, LoaderCircle, MousePointer2, X } from "lucide-react";
+import { Crop, Image, LoaderCircle, MousePointer2, RefreshCw, Snowflake, X } from "lucide-react";
 import type { CaptureOverlayOpenedPayload, CaptureRegion, DisplayInfo, ShotSettings, VirtualDisplayBounds, WindowTarget } from "@atris-shot/shot-core";
 import { DEFAULT_SHOT_SETTINGS } from "@atris-shot/shot-core";
 import { Button } from "@/components/ui/button";
@@ -24,6 +24,8 @@ const overlayCopy = {
     selected: "Selected window",
     hovered: "Window under cursor",
     displayUnavailable: "No display is available.",
+    frozen: "Frozen",
+    refresh: "Refresh screen (R)",
   },
   tr: {
     saving: "Ekran görüntüsü kaydediliyor...",
@@ -33,6 +35,8 @@ const overlayCopy = {
     selected: "Seçili pencere",
     hovered: "İmleç altındaki pencere",
     displayUnavailable: "Kullanılabilir ekran yok.",
+    frozen: "Donduruldu",
+    refresh: "Ekranı yenile (R)",
   },
 } as const;
 
@@ -48,6 +52,10 @@ export default function CaptureOverlayPage() {
   const [viewport, setViewport] = useState({ width: 1, height: 1 });
   const [capturing, setCapturing] = useState(false);
   const [error, setError] = useState("");
+  const [frozenFrameUrl, setFrozenFrameUrl] = useState("");
+  const [isFrozen, setIsFrozen] = useState(false);
+  const [sessionId, setSessionId] = useState<string | undefined>(undefined);
+  const [refreshing, setRefreshing] = useState(false);
   const pointerStarted = useRef(false);
   const topologySequenceRef = useRef(0);
   const lookupRef = useRef<{ timer: number | null; running: boolean; sequence: number }>({ timer: null, running: false, sequence: 0 });
@@ -95,9 +103,11 @@ export default function CaptureOverlayPage() {
             clipboardMode: settings.clipboardMode,
             postCaptureAction: settings.postCaptureAction,
             overlayCorner: settings.overlayCorner,
+            overlayDisplayId: settings.overlayDisplayId,
             includeCursor: settings.includeCursor,
             captureDelayMs: settings.captureDelayMs,
             historyLimit: settings.historyLimit,
+            sessionId,
           });
           return true;
         }
@@ -109,9 +119,11 @@ export default function CaptureOverlayPage() {
           clipboardMode: settings.clipboardMode,
           postCaptureAction: settings.postCaptureAction,
           overlayCorner: settings.overlayCorner,
+          overlayDisplayId: settings.overlayDisplayId,
           includeCursor: settings.includeCursor,
           captureDelayMs: settings.captureDelayMs,
           historyLimit: settings.historyLimit,
+          sessionId,
         });
         return true;
       } catch (reason) {
@@ -122,8 +134,26 @@ export default function CaptureOverlayPage() {
         setCapturing(false);
       }
     },
-    [displays, primaryDisplay, settings, text.displayUnavailable, topologyReady],
+    [displays, primaryDisplay, sessionId, settings, text.displayUnavailable, topologyReady],
   );
+
+  const closeOverlay = useCallback(() => {
+    setFrozenFrameUrl("");
+    setIsFrozen(false);
+    setSessionId(undefined);
+    setRefreshing(false);
+    void nativeRuntime.hideCaptureOverlay();
+  }, []);
+
+  const refreshOverlay = useCallback(() => {
+    if (!topologyReady || capturing || refreshing) return;
+    setRefreshing(true);
+    setError("");
+    void nativeRuntime.refreshCaptureOverlay().catch((reason) => {
+      setRefreshing(false);
+      setError(String(reason));
+    });
+  }, [capturing, refreshing, topologyReady]);
 
   const updateHoveredWindow = useCallback(
     async () => {
@@ -183,7 +213,7 @@ export default function CaptureOverlayPage() {
     });
     let unlistenOpened: (() => void) | undefined;
     void nativeRuntime.onCaptureOverlayOpened((payload: CaptureOverlayOpenedPayload) => {
-      topologySequenceRef.current += 1;
+      const sequence = ++topologySequenceRef.current;
       if (lookupRef.current.timer) {
         window.clearTimeout(lookupRef.current.timer);
         lookupRef.current.timer = null;
@@ -194,18 +224,39 @@ export default function CaptureOverlayPage() {
       setDrag(null);
       setHoverTarget(null);
       setError("");
+      setFrozenFrameUrl("");
+      setRefreshing(false);
+      setSessionId(payload.sessionId);
+      setIsFrozen(Boolean(payload.frozen));
       setTopologyReady(false);
       setDisplays(payload.displays);
       setVirtualBounds(payload.bounds);
       setTopologyReady(payload.displays.length > 0);
+      if (payload.frozen && payload.sessionId) {
+        void nativeRuntime
+          .getFrozenCaptureFrame(payload.sessionId)
+          .then((dataUrl) => {
+            if (sequence !== topologySequenceRef.current) return;
+            if (dataUrl) setFrozenFrameUrl(dataUrl);
+          })
+          .catch(() => undefined);
+      }
     }).then((dispose) => {
       unlistenOpened = dispose;
+    });
+    let unlistenUnavailable: (() => void) | undefined;
+    void nativeRuntime.onCaptureUnavailable(() => {
+      setRefreshing(false);
+      setFrozenFrameUrl("");
+    }).then((dispose) => {
+      unlistenUnavailable = dispose;
     });
     return () => {
       document.documentElement.classList.remove("overlay-window");
       document.body.classList.remove("overlay-window");
       unlistenOpened?.();
       unlistenSettings?.();
+      unlistenUnavailable?.();
       window.removeEventListener("resize", updateViewport);
       if (lookupRef.current.timer) window.clearTimeout(lookupRef.current.timer);
     };
@@ -213,7 +264,7 @@ export default function CaptureOverlayPage() {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") void nativeRuntime.hideCaptureOverlay();
+      if (event.key === "Escape") closeOverlay();
       if (event.key === "Enter" && topologyReady && !capturing) {
         event.preventDefault();
         void capture(
@@ -222,12 +273,24 @@ export default function CaptureOverlayPage() {
           hoverTarget,
         );
       }
+      if (
+        (event.key === "r" || event.key === "R") &&
+        topologyReady &&
+        !capturing &&
+        !refreshing &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey
+      ) {
+        event.preventDefault();
+        refreshOverlay();
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [capture, capturing, displays, hoverTarget, primaryDisplay, topologyReady]);
+  }, [capture, capturing, closeOverlay, displays, hoverTarget, primaryDisplay, refreshOverlay, refreshing, topologyReady]);
 
   const onPointerDown = (event: PointerEvent<HTMLElement>) => {
     if (!topologyReady || capturing || (event.target as HTMLElement).closest("button")) return;
@@ -256,6 +319,14 @@ export default function CaptureOverlayPage() {
     const clicked = width < dragThreshold && height < dragThreshold;
     setDrag(null);
     if (clicked) {
+      if (isFrozen && hoverTarget) {
+        void capture(
+          hoverTarget.region,
+          displayForRegion(displays, hoverTarget.region) || primaryDisplay,
+          hoverTarget,
+        );
+        return;
+      }
       void nativeRuntime
         .windowTargetAtCursor()
         .then((target) => {
@@ -292,11 +363,21 @@ export default function CaptureOverlayPage() {
 
   return (
     <main
-      className="relative h-screen w-screen cursor-crosshair overflow-hidden text-white"
+      className={`relative h-screen w-screen cursor-crosshair overflow-hidden text-white${frozenFrameUrl ? " bg-black" : ""}`}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
     >
+      {frozenFrameUrl && (
+        <img
+          src={frozenFrameUrl}
+          alt=""
+          aria-hidden="true"
+          draggable={false}
+          className="pointer-events-none absolute inset-0 h-full w-full select-none object-fill"
+        />
+      )}
+
       <CaptureDimmer rect={selection || activeRegionRect} />
 
       {primaryDisplay && (
@@ -336,6 +417,24 @@ export default function CaptureOverlayPage() {
       <div className="absolute left-1/2 top-5 flex max-w-3xl -translate-x-1/2 items-center gap-2 rounded-lg border border-white/15 bg-black/65 px-3 py-2 text-sm shadow-2xl backdrop-blur-xl">
         {capturing ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Crop className="h-4 w-4" />}
         <span>{capturing ? text.saving : selection ? text.drag : text.hover}</span>
+        {isFrozen && (
+          <span className="inline-flex items-center gap-1 rounded border border-white/15 bg-white/10 px-1.5 py-0.5 text-[11px] font-medium text-white/90">
+            <Snowflake className="h-3 w-3" />
+            {text.frozen}
+          </span>
+        )}
+        <Button
+          type="button"
+          size="icon"
+          variant="ghost"
+          className="h-7 w-7 border border-white/15 bg-white/5 text-white hover:bg-white/15 hover:text-white"
+          disabled={capturing || refreshing}
+          title={text.refresh}
+          aria-label={text.refresh}
+          onClick={refreshOverlay}
+        >
+          <RefreshCw className={`h-3.5 w-3.5${refreshing ? " animate-spin" : ""}`} />
+        </Button>
       </div>
 
       {error && (
@@ -349,7 +448,7 @@ export default function CaptureOverlayPage() {
         variant="ghost"
         className="absolute right-5 top-5 h-9 w-9 border border-white/15 bg-black/50 text-white hover:bg-white/15 hover:text-white"
         aria-label="Close capture overlay"
-        onClick={() => void nativeRuntime.hideCaptureOverlay()}
+        onClick={closeOverlay}
       >
         <X className="h-4 w-4" />
       </Button>

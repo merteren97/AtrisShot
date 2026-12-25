@@ -21,7 +21,10 @@ import { useUiPreferences } from "@/lib/ui-preferences";
 const AUTO_HIDE_DELAY_MS = 4_000;
 const POINTER_LEAVE_DELAY_MS = 500;
 const SHOT_DRAG_THRESHOLD_PX = 7;
-const MAX_OVERLAY_ENTRIES = 5;
+const OVERLAY_CARD_HEIGHT = 175;
+const OVERLAY_CARD_GAP = 12;
+const OVERLAY_CONTENT_PADDING = 24;
+const DISMISSED_OVERLAY_CAP = 200;
 const DISMISSED_OVERLAY_STORAGE_KEY = "atris-shot.dismissed-overlay-entries";
 
 type PresentationState = "expanded" | "collapsed" | "hidden";
@@ -34,6 +37,8 @@ const overlayCopy = {
     edit: "Edit screenshot",
     dismiss: "Remove from quick preview",
     preview: "Screenshot preview",
+    moreQueued: (count: number) => `+${count} more`,
+    moreQueuedTitle: (count: number) => `${count} older screenshots queued`,
   },
   tr: {
     open: "Hızlı önizlemeyi aç",
@@ -42,6 +47,8 @@ const overlayCopy = {
     edit: "Ekran görüntüsünü düzenle",
     dismiss: "Hızlı önizlemeden kaldır",
     preview: "Ekran görüntüsü önizlemesi",
+    moreQueued: (count: number) => `+${count} daha`,
+    moreQueuedTitle: (count: number) => `${count} eski ekran görüntüsü sırada`,
   },
 } as const;
 
@@ -51,7 +58,7 @@ function readDismissedOverlayIds() {
     const parsed = JSON.parse(window.sessionStorage.getItem(DISMISSED_OVERLAY_STORAGE_KEY) || "[]");
     return new Set(
       Array.isArray(parsed)
-        ? parsed.filter((id): id is string => typeof id === "string").slice(-50)
+        ? parsed.filter((id): id is string => typeof id === "string").slice(-DISMISSED_OVERLAY_CAP)
         : [],
     );
   } catch {
@@ -63,32 +70,40 @@ function persistDismissedOverlayIds(ids: Set<string>) {
   try {
     window.sessionStorage.setItem(
       DISMISSED_OVERLAY_STORAGE_KEY,
-      JSON.stringify(Array.from(ids).slice(-50)),
+      JSON.stringify(Array.from(ids).slice(-DISMISSED_OVERLAY_CAP)),
     );
   } catch {
     // Session storage is a convenience; the in-memory set remains authoritative.
   }
 }
 
-function getAvailableOverlayCapacity(): number {
-  if (typeof window === "undefined") return MAX_OVERLAY_ENTRIES;
-  const usableHeight = window.screen?.availHeight || window.innerHeight || 900;
-  // Card height 175px + gap 12px = 187px; reserve padding and margins
-  const calculated = Math.floor((usableHeight - 96 - 16) / 187);
-  return Math.min(MAX_OVERLAY_ENTRIES, Math.max(3, calculated));
+function computeOverlayCapacity(usableHeight: number): number {
+  return Math.max(
+    1,
+    Math.floor(
+      (usableHeight - OVERLAY_CONTENT_PADDING + OVERLAY_CARD_GAP) /
+        (OVERLAY_CARD_HEIGHT + OVERLAY_CARD_GAP),
+    ),
+  );
+}
+
+function getFallbackOverlayCapacity(): number {
+  if (typeof window === "undefined") return computeOverlayCapacity(900 - 96);
+  const usableHeight = Math.max(180, (window.screen?.availHeight || window.innerHeight || 900) - 96);
+  return computeOverlayCapacity(usableHeight);
 }
 
 function upsertOverlayEntry(
   entries: ShotHistoryEntry[],
   nextEntry: ShotHistoryEntry,
   dismissedIds: Set<string>,
+  maxQueueSize: number,
 ) {
   if (dismissedIds.has(nextEntry.id)) return entries;
-  const maxCapacity = getAvailableOverlayCapacity();
   const withoutCurrent = entries.filter((entry) => entry.id !== nextEntry.id);
-  // Add new screenshot to the bottom, pushing older shots upwards
+  // Add new screenshot to the bottom, pushing older shots upwards into the FIFO queue
   const updated = [...withoutCurrent, nextEntry];
-  return updated.slice(-maxCapacity);
+  return updated.slice(-Math.max(1, maxQueueSize));
 }
 
 export type OverlayPageProps = {
@@ -102,9 +117,12 @@ export default function OverlayPage({ onPreview }: OverlayPageProps = {}) {
   const [settings, setSettings] = useState<ShotSettings>(DEFAULT_SHOT_SETTINGS);
   const [presentation, setPresentation] = useState<PresentationState>("hidden");
   const [manualPinned, setManualPinned] = useState(false);
+  const [visibleCapacity, setVisibleCapacity] = useState<number>(getFallbackOverlayCapacity);
   const dismissedEntryIdsRef = useRef<Set<string>>(readDismissedOverlayIds());
   const entriesRef = useRef(entries);
   const settingsRef = useRef(settings);
+  const presentationRef = useRef(presentation);
+  const visibleCapacityRef = useRef(visibleCapacity);
   const isPointerInsideRef = useRef(false);
   const isDraggingRef = useRef(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -116,6 +134,20 @@ export default function OverlayPage({ onPreview }: OverlayPageProps = {}) {
   useEffect(() => {
     settingsRef.current = settings;
   }, [settings]);
+
+  useEffect(() => {
+    presentationRef.current = presentation;
+  }, [presentation]);
+
+  useEffect(() => {
+    visibleCapacityRef.current = visibleCapacity;
+  }, [visibleCapacity]);
+
+  const applyOverlayMetrics = useCallback((result?: { visibleCapacity?: number } | null) => {
+    if (result && typeof result.visibleCapacity === "number" && result.visibleCapacity > 0) {
+      setVisibleCapacity(result.visibleCapacity);
+    }
+  }, []);
 
   const clearTimer = useCallback(() => {
     if (timerRef.current) clearTimeout(timerRef.current);
@@ -147,10 +179,16 @@ export default function OverlayPage({ onPreview }: OverlayPageProps = {}) {
     setPresentation("expanded");
     if (count > 0) {
       void nativeRuntime
-        .setOverlayPresentation(count, "expanded", settingsRef.current.overlayCorner)
+        .setOverlayPresentation(
+          count,
+          "expanded",
+          settingsRef.current.overlayCorner,
+          settingsRef.current.overlayDisplayId,
+        )
+        .then(applyOverlayMetrics)
         .catch(() => undefined);
     }
-  }, [clearTimer]);
+  }, [applyOverlayMetrics, clearTimer]);
 
   const dismissEntry = useCallback((id: string) => {
     const dismissedIds = dismissedEntryIdsRef.current;
@@ -160,8 +198,16 @@ export default function OverlayPage({ onPreview }: OverlayPageProps = {}) {
   }, []);
 
   const reloadSettings = useCallback(() => {
-    void loadDesktopSettings().then(setSettings).catch(() => undefined);
-  }, []);
+    void loadDesktopSettings()
+      .then((nextSettings) => {
+        setSettings(nextSettings);
+        void nativeRuntime
+          .getOverlayMetrics(nextSettings.overlayDisplayId)
+          .then(applyOverlayMetrics)
+          .catch(() => undefined);
+      })
+      .catch(() => undefined);
+  }, [applyOverlayMetrics]);
 
   useEffect(() => {
     document.documentElement.classList.add("overlay-window");
@@ -172,12 +218,13 @@ export default function OverlayPage({ onPreview }: OverlayPageProps = {}) {
     void nativeRuntime.onShotCaptured(({ kind, entry }) => {
       if (dismissedEntryIdsRef.current.has(entry.id)) return;
       const current = entriesRef.current;
+      const maxQueueSize = Math.max(visibleCapacityRef.current, settingsRef.current.historyLimit || 100);
       const nextEntries =
         kind === "updated"
           ? current.some((item) => item.id === entry.id)
             ? current.map((item) => (item.id === entry.id ? entry : item))
             : current
-          : upsertOverlayEntry(current, entry, dismissedEntryIdsRef.current);
+          : upsertOverlayEntry(current, entry, dismissedEntryIdsRef.current, maxQueueSize);
       entriesRef.current = nextEntries;
       setEntries(nextEntries);
       revealForCapture(nextEntries.length);
@@ -197,6 +244,25 @@ export default function OverlayPage({ onPreview }: OverlayPageProps = {}) {
         return "expanded";
       });
     }).then((dispose) => disposers.push(dispose));
+    void nativeRuntime.onOverlayMetricsChanged((metrics) => {
+      const prevCapacity = visibleCapacityRef.current;
+      applyOverlayMetrics(metrics);
+      if (
+        metrics.visibleCapacity > 0 &&
+        metrics.visibleCapacity !== prevCapacity &&
+        entriesRef.current.length > 0 &&
+        presentationRef.current !== "hidden"
+      ) {
+        void nativeRuntime
+          .setOverlayPresentation(
+            entriesRef.current.length,
+            presentationRef.current,
+            settingsRef.current.overlayCorner,
+            settingsRef.current.overlayDisplayId,
+          )
+          .catch(() => undefined);
+      }
+    }).then((dispose) => disposers.push(dispose));
     void nativeRuntime.onShotDeleted(({ id }) => {
       setEntries((current) => current.filter((entry) => entry.id !== id));
     }).then((dispose) => disposers.push(dispose));
@@ -211,18 +277,31 @@ export default function OverlayPage({ onPreview }: OverlayPageProps = {}) {
       document.body.classList.remove("overlay-window");
       disposers.forEach((dispose) => dispose());
     };
-  }, [clearTimer, reloadSettings, revealForCapture]);
+  }, [applyOverlayMetrics, clearTimer, reloadSettings, revealForCapture]);
+
+  useEffect(() => {
+    if (isNativeRuntime()) return;
+    const handleResize = () => {
+      setVisibleCapacity(getFallbackOverlayCapacity());
+    };
+    window.addEventListener("resize", handleResize);
+    return () => window.removeEventListener("resize", handleResize);
+  }, []);
 
   useEffect(() => {
     const state = entries.length ? presentation : "hidden";
     if (state === "hidden") {
-      void nativeRuntime.setOverlayPresentation(0, "hidden", settings.overlayCorner).catch(() => undefined);
+      void nativeRuntime
+        .setOverlayPresentation(0, "hidden", settings.overlayCorner, settings.overlayDisplayId)
+        .then(applyOverlayMetrics)
+        .catch(() => undefined);
       return;
     }
     void nativeRuntime
-      .setOverlayPresentation(entries.length, state, settings.overlayCorner)
+      .setOverlayPresentation(entries.length, state, settings.overlayCorner, settings.overlayDisplayId)
+      .then(applyOverlayMetrics)
       .catch(() => undefined);
-  }, [entries.length, presentation, settings.overlayCorner]);
+  }, [applyOverlayMetrics, entries.length, presentation, settings.overlayCorner, settings.overlayDisplayId]);
 
   useEffect(() => {
     if (presentation === "expanded" && !manualPinned) scheduleAutoHide();
@@ -259,9 +338,15 @@ export default function OverlayPage({ onPreview }: OverlayPageProps = {}) {
     setPresentation(nextState);
     const count = entriesRef.current.length;
     void nativeRuntime
-      .setOverlayPresentation(count, count > 0 ? nextState : "hidden", settingsRef.current.overlayCorner)
+      .setOverlayPresentation(
+        count,
+        count > 0 ? nextState : "hidden",
+        settingsRef.current.overlayCorner,
+        settingsRef.current.overlayDisplayId,
+      )
+      .then(applyOverlayMetrics)
       .catch(() => undefined);
-  }, [clearTimer, collapsedState]);
+  }, [applyOverlayMetrics, clearTimer, collapsedState]);
 
   const previewEntry = useCallback((entryId: string) => {
     if (onPreview) {
@@ -324,6 +409,9 @@ export default function OverlayPage({ onPreview }: OverlayPageProps = {}) {
     );
   }
 
+  const visibleEntries = entries.slice(-visibleCapacity);
+  const hiddenCount = Math.max(0, entries.length - visibleEntries.length);
+
   return (
     <main
       className="flex min-h-screen w-full items-end bg-transparent p-3"
@@ -348,11 +436,12 @@ export default function OverlayPage({ onPreview }: OverlayPageProps = {}) {
       }}
     >
       <div className="flex max-h-full w-full flex-col gap-3 justify-end overflow-visible">
-        {entries.map((entry) => (
+        {visibleEntries.map((entry, index) => (
           <OverlayCard
             key={entry.id}
             entry={entry}
             text={text}
+            queuedCount={index === 0 ? hiddenCount : 0}
             onCollapse={collapse}
             onDismiss={() => dismissEntry(entry.id)}
             onEdit={editEntry}
@@ -369,6 +458,7 @@ export default function OverlayPage({ onPreview }: OverlayPageProps = {}) {
 function OverlayCard({
   entry,
   text,
+  queuedCount = 0,
   onCollapse,
   onDismiss,
   onEdit,
@@ -378,6 +468,7 @@ function OverlayCard({
 }: {
   entry: ShotHistoryEntry;
   text: (typeof overlayCopy)["en"] | (typeof overlayCopy)["tr"];
+  queuedCount?: number;
   onCollapse: () => void;
   onDismiss: () => void;
   onEdit: (entryId: string) => void;
@@ -542,6 +633,15 @@ function OverlayCard({
         />
       ) : (
         <div className="grid h-full place-items-center bg-muted/90"><Image className="h-7 w-7 text-muted-foreground" /></div>
+      )}
+      {queuedCount > 0 && (
+        <span
+          aria-label={text.moreQueuedTitle(queuedCount)}
+          title={text.moreQueuedTitle(queuedCount)}
+          className="pointer-events-none absolute left-2 top-2 z-10 inline-flex items-center rounded-full border border-white/15 bg-black/70 px-2 py-0.5 text-[10px] font-semibold leading-none tabular-nums text-white shadow-sm"
+        >
+          {text.moreQueued(queuedCount)}
+        </span>
       )}
       <div className="pointer-events-none absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-black/75 via-black/35 to-transparent opacity-0 transition-opacity duration-200 group-hover:opacity-100 group-focus-within:opacity-100" />
       <div className="absolute inset-x-0 bottom-0 flex items-center justify-between gap-2 px-2.5 pb-2 pt-4 opacity-0 transition-opacity duration-200 group-hover:opacity-100 group-focus-within:opacity-100">

@@ -12,12 +12,15 @@ import {
   LayoutPanelTop,
   LoaderCircle,
   MapPinned,
+  Monitor,
   Palette,
+  RefreshCw,
   RotateCcw,
   Save,
+  Snowflake,
   Trash2,
 } from "lucide-react";
-import type { ClipboardMode, OverlayCorner, OverlayVisibilityMode, PostCaptureAction, ShotSettings } from "@atris-shot/shot-core";
+import type { ClipboardMode, DisplayInfo, OverlayCorner, OverlayVisibilityMode, PostCaptureAction, ShotSettings } from "@atris-shot/shot-core";
 import { DEFAULT_SHOT_SETTINGS } from "@atris-shot/shot-core";
 import { ShortcutRecorder } from "@/components/shortcut-recorder";
 import { Button } from "@/components/ui/button";
@@ -77,12 +80,27 @@ const copy = {
     cornerOverlay: "Show quick preview",
     openEditor: "Open editor",
     saveSilently: "Save silently",
+    freezeScreen: "Freeze screen during capture",
+    freezeScreenHint: "Freezes all screens before selection opens so right-click menus, tooltips, and moving content stay visible.",
+    freezeOn: "Freeze screen (recommended)",
+    freezeOff: "Live screen",
     overlayTitle: "Quick preview",
     overlayDescription: "Choose how recent captures appear and how the panel can be recalled.",
     overlayVisibility: "Visibility",
     edgeAutoHide: "Collapse to edge",
     alwaysVisible: "Keep open",
     shortcutOnly: "Shortcut only",
+    overlayDisplay: "Display",
+    primaryDisplay: "Primary display",
+    primaryBadge: "Primary",
+    displayFallbackHint: "The previously selected display is not currently connected. Falling back to the primary display until it reconnects.",
+    refreshDisplays: "Refresh displays",
+    displaysRefreshed: "Displays refreshed.",
+    displaysRefreshError: "Displays could not be refreshed:",
+    movePreviewToScreen: "Move preview to selected screen",
+    previewRepositioned: "Quick preview repositioned to the selected screen.",
+    repositionDesktopOnly: "Moving the quick preview is available in the packaged desktop app.",
+    repositionError: "Quick preview could not be repositioned:",
     overlayShortcutTitle: "Quick preview shortcut",
     overlayShortcutDescription: "Toggle the recent-captures panel from anywhere.",
     saveOverlayShortcut: "Save preview shortcut",
@@ -164,12 +182,27 @@ const copy = {
     cornerOverlay: "Hızlı önizlemeyi göster",
     openEditor: "Editörü aç",
     saveSilently: "Sessiz kaydet",
+    freezeScreen: "Yakalama sırasında ekranı dondur",
+    freezeScreenHint: "Seçim katmanı açılmadan önce tüm ekranları dondurur; sağ tık menüleri, ipuçları ve hareketli içerikler kaybolmaz.",
+    freezeOn: "Ekranı dondur (önerilen)",
+    freezeOff: "Canlı ekran",
     overlayTitle: "Hızlı önizleme",
     overlayDescription: "Son çekimlerin nasıl görüneceğini ve panelin nasıl geri çağrılacağını seç.",
     overlayVisibility: "Görünürlük",
     edgeAutoHide: "Kenara daralt",
     alwaysVisible: "Açık tut",
     shortcutOnly: "Yalnız kısayolla göster",
+    overlayDisplay: "Ekran",
+    primaryDisplay: "Birincil ekran",
+    primaryBadge: "Birincil",
+    displayFallbackHint: "Önceden seçilen ekran şu anda bağlı değil. Yeniden bağlanana kadar birincil ekran kullanılacak.",
+    refreshDisplays: "Ekranları yenile",
+    displaysRefreshed: "Ekranlar yenilendi.",
+    displaysRefreshError: "Ekranlar yenilenemedi:",
+    movePreviewToScreen: "Hızlı önizlemeyi seçili ekrana taşı",
+    previewRepositioned: "Hızlı önizleme seçili ekrana taşındı.",
+    repositionDesktopOnly: "Hızlı önizlemeyi taşıma paketlenmiş masaüstü uygulamasında kullanılabilir.",
+    repositionError: "Hızlı önizleme taşınamadı:",
     overlayShortcutTitle: "Hızlı önizleme kısayolu",
     overlayShortcutDescription: "Son çekimler panelini her yerden açıp kapat.",
     saveOverlayShortcut: "Önizleme kısayolunu kaydet",
@@ -215,6 +248,7 @@ export function SettingsPanel({
   const { locale, theme, setLocale, setTheme } = useUiPreferences();
   const text = copy[locale];
   const [settings, setSettings] = useState<ShotSettings>(DEFAULT_SHOT_SETTINGS);
+  const [displays, setDisplays] = useState<DisplayInfo[]>([]);
   const [shortcutDraft, setShortcutDraft] = useState(DEFAULT_SHOT_SETTINGS.shortcut);
   const [overlayShortcutDraft, setOverlayShortcutDraft] = useState(DEFAULT_SHOT_SETTINGS.overlayShortcut);
   const [loading, setLoading] = useState(true);
@@ -234,7 +268,44 @@ export function SettingsPanel({
       })
       .catch((reason) => setError(String(reason)))
       .finally(() => setLoading(false));
+    void nativeRuntime
+      .listDisplays()
+      .then(setDisplays)
+      .catch(() => undefined);
   }, [onSettingsChanged]);
+
+  const refreshDisplays = async () => {
+    setSaving("refreshDisplays");
+    setMessage("");
+    setError("");
+    try {
+      const nextDisplays = await nativeRuntime.listDisplays();
+      setDisplays(nextDisplays);
+      setMessage(text.displaysRefreshed);
+    } catch (reason) {
+      setError(`${text.displaysRefreshError} ${String(reason)}`);
+    } finally {
+      setSaving("");
+    }
+  };
+
+  const repositionPreview = async () => {
+    setSaving("repositionPreview");
+    setMessage("");
+    setError("");
+    try {
+      if (!isNativeRuntime()) {
+        setMessage(text.repositionDesktopOnly);
+        return;
+      }
+      await nativeRuntime.repositionOverlay(settings.overlayCorner, settings.overlayDisplayId);
+      setMessage(text.previewRepositioned);
+    } catch (reason) {
+      setError(`${text.repositionError} ${String(reason)}`);
+    } finally {
+      setSaving("");
+    }
+  };
 
   const persist = async (next: ShotSettings, savingKey: string) => {
     const normalized = { ...next, saveFolder: stripWindowsVerbatimPath(next.saveFolder) };
@@ -243,11 +314,14 @@ export function SettingsPanel({
     setError("");
     try {
       await saveDesktopSettings(normalized);
+      setSettings(normalized);
+      onSettingsChanged(normalized);
       if (savingKey === "historyLimit" && isNativeRuntime()) {
         await nativeRuntime.pruneShotHistory(normalized.historyLimit);
       }
-      setSettings(normalized);
-      onSettingsChanged(normalized);
+      if ((savingKey === "overlayCorner" || savingKey === "overlayDisplayId") && isNativeRuntime()) {
+        await nativeRuntime.repositionOverlay(normalized.overlayCorner, normalized.overlayDisplayId);
+      }
       setMessage(text.preferenceSaved);
     } catch (reason) {
       setError(String(reason));
@@ -520,6 +594,23 @@ export function SettingsPanel({
             ]}
             onChange={(value) => void persist({ ...settings, postCaptureAction: value as PostCaptureAction }, "postCaptureAction")}
           />
+          <div className="space-y-2 border-t pt-5">
+            <div className="flex items-center gap-2 text-sm font-medium">
+              <Snowflake className="h-4 w-4 text-muted-foreground" />
+              <span>{text.freezeScreen}</span>
+            </div>
+            <ChoiceGroup
+              label={text.freezeScreen}
+              hideLegend
+              value={settings.freezeScreenOnCapture ? "on" : "off"}
+              options={[
+                ["on", text.freezeOn],
+                ["off", text.freezeOff],
+              ]}
+              onChange={(value) => void persist({ ...settings, freezeScreenOnCapture: value === "on" }, "freezeScreenOnCapture")}
+            />
+            <p className="text-xs leading-5 text-muted-foreground">{text.freezeScreenHint}</p>
+          </div>
         </CardContent>
       </Card>
 
@@ -550,6 +641,33 @@ export function SettingsPanel({
             ]}
             onChange={(value) => void persist({ ...settings, overlayCorner: value as OverlayCorner }, "overlayCorner")}
           />
+          <div className="space-y-3">
+            <ChoiceGroup
+              label={text.overlayDisplay}
+              value={settings.overlayDisplayId}
+              options={[
+                ["primary", text.primaryDisplay],
+                ...displays.map((display): [string, string] => [
+                  display.id,
+                  `${display.name} (${display.width}×${display.height}${display.primary ? ` · ${text.primaryBadge}` : ""})`,
+                ]),
+              ]}
+              onChange={(value) => void persist({ ...settings, overlayDisplayId: value }, "overlayDisplayId")}
+            />
+            {settings.overlayDisplayId !== "primary" &&
+              displays.length > 0 &&
+              !displays.some((display) => display.id === settings.overlayDisplayId) && (
+                <p className="text-xs leading-5 text-muted-foreground">{text.displayFallbackHint}</p>
+              )}
+            <div className="flex flex-wrap gap-2">
+              <Button type="button" size="sm" variant="outline" disabled={saving === "refreshDisplays"} onClick={() => void refreshDisplays()}>
+                <RefreshCw className={`h-3.5 w-3.5${saving === "refreshDisplays" ? " animate-spin" : ""}`} /> {text.refreshDisplays}
+              </Button>
+              <Button type="button" size="sm" variant="outline" disabled={saving === "repositionPreview"} onClick={() => void repositionPreview()}>
+                {saving === "repositionPreview" ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Monitor className="h-3.5 w-3.5" />} {text.movePreviewToScreen}
+              </Button>
+            </div>
+          </div>
           <div className="rounded-lg border bg-muted/20 p-3">
             <div className="mb-3">
               <p className="text-sm font-medium">{text.overlayShortcutTitle}</p>
@@ -689,15 +807,17 @@ function ChoiceGroup({
   value,
   options,
   onChange,
+  hideLegend = false,
 }: {
   label: string;
   value: string;
   options: [string, string][];
   onChange: (value: string) => void;
+  hideLegend?: boolean;
 }) {
   return (
     <fieldset>
-      <legend className="mb-2 text-sm font-medium">{label}</legend>
+      <legend className={hideLegend ? "sr-only" : "mb-2 text-sm font-medium"}>{label}</legend>
       <div className="flex flex-wrap gap-2">
         {options.map(([option, text]) => (
           <Button key={option} type="button" size="sm" variant={value === option ? "default" : "outline"} aria-pressed={value === option} onClick={() => onChange(option)}>

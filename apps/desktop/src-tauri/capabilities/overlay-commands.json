@@ -7,6 +7,8 @@
     "allow-copy-shot-image",
     "allow-read-shot-data-url",
     "allow-set-overlay-presentation",
+    "allow-reposition-overlay",
+    "allow-get-overlay-metrics",
     "allow-hide-overlay",
     "allow-open-editor-window",
     "allow-set-tray-locale"
