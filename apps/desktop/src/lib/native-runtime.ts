@@ -185,6 +185,10 @@ export const nativeRuntime = {
     listen("result-overlay-opened", callback),
   onResultOverlayToggleRequested: (callback: () => void) =>
     listen("result-overlay-toggle-requested", callback),
+  onResultOverlayEdgeReveal: (callback: () => void) =>
+    listen("result-overlay-edge-reveal", callback),
+  onResultOverlayPointerLeft: (callback: () => void) =>
+    listen("result-overlay-pointer-left", callback),
   onOverlayMetricsChanged: (callback: (metrics: OverlayPresentationResult) => void) =>
     listen<OverlayPresentationResult>("overlay-metrics-changed", (event) => callback(event.payload)),
   onShotDeleted: (callback: (payload: { id: string }) => void) =>

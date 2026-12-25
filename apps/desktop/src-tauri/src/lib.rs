@@ -11,10 +11,10 @@ use std::{
     process::Command,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, OnceLock,
+        Arc, Condvar, Mutex, OnceLock,
     },
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::{
     menu::{Menu, MenuItem},
@@ -52,6 +52,120 @@ struct FrozenCaptureSession {
 
 #[derive(Default)]
 struct FrozenCaptureState(Mutex<Option<FrozenCaptureSession>>);
+
+#[derive(Clone, Debug, Default)]
+enum OverlayWatchMode {
+    #[default]
+    Disarmed,
+    ArmedEdge {
+        corner: String,
+        display_id: String,
+        cooldown_until: Instant,
+    },
+    WatchExpanded {
+        pos: PhysicalPosition<i32>,
+        size: PhysicalSize<u32>,
+        scale: f64,
+        opened_by_edge: bool,
+        entered_once: bool,
+        grace_until: Instant,
+        outside_since: Option<Instant>,
+    },
+}
+
+#[derive(Default)]
+struct OverlayEdgeWatchState {
+    mode: OverlayWatchMode,
+    active_item_count: u32,
+    last_edge_reveal: Option<Instant>,
+}
+
+#[derive(Default)]
+struct OverlayEdgeWatcher {
+    state: Mutex<OverlayEdgeWatchState>,
+    wake: Condvar,
+}
+
+impl OverlayEdgeWatcher {
+    fn set_disarmed(&self, active_item_count: u32) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.active_item_count = active_item_count;
+            guard.mode = OverlayWatchMode::Disarmed;
+            guard.last_edge_reveal = None;
+            self.wake.notify_all();
+        }
+    }
+
+    fn arm_edge(&self, active_item_count: u32, corner: String, display_id: String) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.active_item_count = active_item_count;
+            guard.last_edge_reveal = None;
+            guard.mode = if active_item_count > 0 {
+                OverlayWatchMode::ArmedEdge {
+                    corner,
+                    display_id,
+                    cooldown_until: Instant::now() + Duration::from_millis(450),
+                }
+            } else {
+                OverlayWatchMode::Disarmed
+            };
+            self.wake.notify_all();
+        }
+    }
+
+    fn update_armed_target(&self, corner: String, display_id: String) {
+        if let Ok(mut guard) = self.state.lock() {
+            if let OverlayWatchMode::ArmedEdge {
+                corner: ref mut existing_corner,
+                display_id: ref mut existing_display_id,
+                ..
+            } = guard.mode
+            {
+                *existing_corner = corner;
+                *existing_display_id = display_id;
+                self.wake.notify_all();
+            }
+        }
+    }
+
+    fn watch_expanded(
+        &self,
+        active_item_count: u32,
+        pos: PhysicalPosition<i32>,
+        size: PhysicalSize<u32>,
+        scale: f64,
+        edge_auto_hide_enabled: bool,
+    ) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.active_item_count = active_item_count;
+            if !edge_auto_hide_enabled || active_item_count == 0 {
+                guard.mode = OverlayWatchMode::Disarmed;
+                guard.last_edge_reveal = None;
+                self.wake.notify_all();
+                return;
+            }
+            let opened_by_edge = guard
+                .last_edge_reveal
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(2));
+            guard.mode = OverlayWatchMode::WatchExpanded {
+                pos,
+                size,
+                scale,
+                opened_by_edge,
+                entered_once: opened_by_edge,
+                grace_until: Instant::now() + Duration::from_millis(350),
+                outside_since: None,
+            };
+            self.wake.notify_all();
+        }
+    }
+
+    fn clear_edge_reveal_marker(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.last_edge_reveal = None;
+        }
+    }
+}
 
 static CAPTURE_HIDDEN_WINDOWS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 static CAPTURE_OVERLAY_OPENING: AtomicBool = AtomicBool::new(false);
@@ -317,6 +431,21 @@ fn overlay_corner_from_settings_file(path: &Path) -> String {
         .ok()
         .map(|contents| overlay_corner_from_settings_json(&contents))
         .unwrap_or_else(|| "bottom-left".to_string())
+}
+
+fn overlay_visibility_mode_from_settings_json(contents: &str) -> String {
+    match shortcut_value_from_settings_json(contents, "overlayVisibilityMode").as_deref() {
+        Some("always-visible") => "always-visible".to_string(),
+        Some("shortcut-only") => "shortcut-only".to_string(),
+        _ => "edge-auto-hide".to_string(),
+    }
+}
+
+fn overlay_visibility_mode_from_settings_file(path: &Path) -> String {
+    fs::read_to_string(path)
+        .ok()
+        .map(|contents| overlay_visibility_mode_from_settings_json(&contents))
+        .unwrap_or_else(|| "edge-auto-hide".to_string())
 }
 
 fn freeze_screen_from_settings_json(contents: &str) -> bool {
@@ -942,6 +1071,37 @@ fn cursor_position_native() -> Option<(i32, i32)> {
         } else {
             None
         }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn is_any_mouse_button_down_native() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON,
+    };
+    unsafe {
+        let left = (GetAsyncKeyState(i32::from(VK_LBUTTON)) as u16 & 0x8000) != 0;
+        let right = (GetAsyncKeyState(i32::from(VK_RBUTTON)) as u16 & 0x8000) != 0;
+        left || right
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_any_mouse_button_down_native() -> bool {
+    false
+}
+
+fn cursor_position_for_app(app: &AppHandle) -> Option<(i32, i32)> {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = app;
+        cursor_position_native()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        app.cursor_position()
+            .ok()
+            .map(|pos| (pos.x.round() as i32, pos.y.round() as i32))
     }
 }
 
@@ -2379,18 +2539,15 @@ fn overlay_position_in_work_area(
     scale_factor: f64,
 ) -> PhysicalPosition<i32> {
     let scale = scale_factor.max(0.1);
-    let margin = (24.0 * scale).round() as i32;
-    let bottom_margin = (24.0 * scale).round() as i32;
-    let right = work_area_position.x
-        + work_area_size
-            .width
-            .saturating_sub(window_size.width + margin as u32) as i32;
-    let left = work_area_position.x + margin;
-    let top = work_area_position.y + margin;
+    let v_margin = (12.0 * scale).round() as i32;
+    let left = work_area_position.x;
+    let right =
+        work_area_position.x + work_area_size.width.saturating_sub(window_size.width) as i32;
+    let top = work_area_position.y + v_margin;
     let bottom = work_area_position.y
         + work_area_size
             .height
-            .saturating_sub(window_size.height + bottom_margin as u32) as i32;
+            .saturating_sub(window_size.height.saturating_add(v_margin as u32)) as i32;
     match corner {
         "bottom-right" => PhysicalPosition {
             x: right,
@@ -2402,39 +2559,210 @@ fn overlay_position_in_work_area(
     }
 }
 
-fn overlay_edge_position_in_work_area(
+fn cursor_in_overlay_edge_zone(
+    cursor: (i32, i32),
     corner: &str,
     work_area_position: &PhysicalPosition<i32>,
     work_area_size: &PhysicalSize<u32>,
-    window_size: &PhysicalSize<u32>,
     scale_factor: f64,
-) -> PhysicalPosition<i32> {
-    let scale = scale_factor.max(0.1);
-    let v_margin = (24.0 * scale).round() as i32;
-    let right =
-        work_area_position.x + work_area_size.width.saturating_sub(window_size.width) as i32;
-    let bottom = work_area_position.y
-        + work_area_size
-            .height
-            .saturating_sub(window_size.height.saturating_add(v_margin as u32)) as i32;
-    match corner {
-        "bottom-right" => PhysicalPosition {
-            x: right,
-            y: bottom,
-        },
-        "top-left" => PhysicalPosition {
-            x: work_area_position.x,
-            y: work_area_position.y + v_margin,
-        },
-        "top-right" => PhysicalPosition {
-            x: right,
-            y: work_area_position.y + v_margin,
-        },
-        _ => PhysicalPosition {
-            x: work_area_position.x,
-            y: bottom,
-        },
+) -> bool {
+    let edge_px = (6.0 * scale_factor.max(0.1)).round().max(4.0) as i32;
+    let wa_top = work_area_position.y;
+    let wa_bottom = work_area_position
+        .y
+        .saturating_add(work_area_size.height as i32);
+    if cursor.1 < wa_top || cursor.1 >= wa_bottom {
+        return false;
     }
+    let wa_left = work_area_position.x;
+    let wa_right = work_area_position
+        .x
+        .saturating_add(work_area_size.width as i32);
+    if corner.ends_with("right") {
+        let trigger_left = wa_right.saturating_sub(edge_px);
+        cursor.0 >= trigger_left && cursor.0 < wa_right
+    } else {
+        cursor.0 >= wa_left && cursor.0 < wa_left.saturating_add(edge_px)
+    }
+}
+
+fn cursor_in_expanded_overlay_zone(
+    cursor: (i32, i32),
+    pos: &PhysicalPosition<i32>,
+    size: &PhysicalSize<u32>,
+    pad_px: i32,
+) -> bool {
+    let left = pos.x.saturating_sub(pad_px);
+    let top = pos.y.saturating_sub(pad_px);
+    let right = pos
+        .x
+        .saturating_add(size.width as i32)
+        .saturating_add(pad_px);
+    let bottom = pos
+        .y
+        .saturating_add(size.height as i32)
+        .saturating_add(pad_px);
+    cursor.0 >= left && cursor.0 < right && cursor.1 >= top && cursor.1 < bottom
+}
+
+fn spawn_overlay_edge_watcher(app: AppHandle) {
+    thread::spawn(move || {
+        let mut edge_dwell_ticks: u8 = 0;
+        loop {
+            let Some(watcher) = app.try_state::<OverlayEdgeWatcher>() else {
+                thread::sleep(Duration::from_millis(250));
+                continue;
+            };
+
+            let snapshot = {
+                let Ok(mut guard) = watcher.state.lock() else {
+                    thread::sleep(Duration::from_millis(100));
+                    continue;
+                };
+                while matches!(guard.mode, OverlayWatchMode::Disarmed) {
+                    edge_dwell_ticks = 0;
+                    guard = match watcher.wake.wait(guard) {
+                        Ok(g) => g,
+                        Err(_) => return,
+                    };
+                }
+                guard.mode.clone()
+            };
+
+            match snapshot {
+                OverlayWatchMode::Disarmed => {
+                    edge_dwell_ticks = 0;
+                }
+                OverlayWatchMode::ArmedEdge {
+                    corner,
+                    display_id,
+                    cooldown_until,
+                } => {
+                    thread::sleep(Duration::from_millis(40));
+                    if Instant::now() < cooldown_until || is_any_mouse_button_down_native() {
+                        edge_dwell_ticks = 0;
+                        continue;
+                    }
+                    let capture_visible = app
+                        .get_webview_window("capture")
+                        .and_then(|w| w.is_visible().ok())
+                        .unwrap_or(false);
+                    if capture_visible {
+                        edge_dwell_ticks = 0;
+                        continue;
+                    }
+                    let Some(cursor) = cursor_position_for_app(&app) else {
+                        edge_dwell_ticks = 0;
+                        continue;
+                    };
+                    let Some((monitor, _)) = resolve_overlay_monitor(&app, Some(&display_id))
+                    else {
+                        edge_dwell_ticks = 0;
+                        continue;
+                    };
+                    let wa = monitor.work_area();
+                    let in_edge = cursor_in_overlay_edge_zone(
+                        cursor,
+                        &corner,
+                        &wa.position,
+                        &wa.size,
+                        monitor.scale_factor(),
+                    );
+                    if in_edge {
+                        edge_dwell_ticks = edge_dwell_ticks.saturating_add(1);
+                        if edge_dwell_ticks >= 2 {
+                            edge_dwell_ticks = 0;
+                            let should_emit = watcher
+                                .state
+                                .lock()
+                                .ok()
+                                .map(|mut guard| {
+                                    if matches!(guard.mode, OverlayWatchMode::ArmedEdge { .. })
+                                        && guard.active_item_count > 0
+                                    {
+                                        guard.mode = OverlayWatchMode::Disarmed;
+                                        guard.last_edge_reveal = Some(Instant::now());
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                })
+                                .unwrap_or(false);
+                            if should_emit {
+                                let _ = app.emit("result-overlay-edge-reveal", ());
+                            }
+                        }
+                    } else {
+                        edge_dwell_ticks = 0;
+                    }
+                }
+                OverlayWatchMode::WatchExpanded {
+                    pos,
+                    size,
+                    scale,
+                    opened_by_edge,
+                    entered_once,
+                    grace_until,
+                    outside_since,
+                } => {
+                    edge_dwell_ticks = 0;
+                    thread::sleep(Duration::from_millis(50));
+                    let overlay_visible = app
+                        .get_webview_window("overlay")
+                        .and_then(|w| w.is_visible().ok())
+                        .unwrap_or(false);
+                    if !overlay_visible {
+                        continue;
+                    }
+                    if is_any_mouse_button_down_native() {
+                        if let Ok(mut guard) = watcher.state.lock() {
+                            if let OverlayWatchMode::WatchExpanded {
+                                outside_since: ref mut slot,
+                                ..
+                            } = guard.mode
+                            {
+                                *slot = None;
+                            }
+                        }
+                        continue;
+                    }
+                    let Some(cursor) = cursor_position_for_app(&app) else {
+                        continue;
+                    };
+                    let pad_px = (16.0 * scale.max(0.1)).round() as i32;
+                    let inside = cursor_in_expanded_overlay_zone(cursor, &pos, &size, pad_px);
+                    let mut should_emit_leave = false;
+                    if let Ok(mut guard) = watcher.state.lock() {
+                        if let OverlayWatchMode::WatchExpanded {
+                            entered_once: ref mut entered,
+                            outside_since: ref mut outside,
+                            ..
+                        } = guard.mode
+                        {
+                            if inside {
+                                *entered = true;
+                                *outside = None;
+                            } else if *entered
+                                || entered_once
+                                || (opened_by_edge && Instant::now() >= grace_until)
+                            {
+                                let started =
+                                    outside.or(outside_since).unwrap_or_else(Instant::now);
+                                *outside = Some(started);
+                                if started.elapsed() >= Duration::from_millis(450) {
+                                    guard.mode = OverlayWatchMode::Disarmed;
+                                    should_emit_leave = true;
+                                }
+                            }
+                        }
+                    }
+                    if should_emit_leave {
+                        let _ = app.emit("result-overlay-pointer-left", ());
+                    }
+                }
+            }
+        }
+    });
 }
 
 fn resolve_overlay_monitor(
@@ -2596,7 +2924,7 @@ fn set_overlay_presentation(
     let result = OverlayPresentationResult {
         visible_capacity,
         max_height,
-        display_id,
+        display_id: display_id.clone(),
     };
 
     let Some(window) = app.get_webview_window("overlay") else {
@@ -2604,48 +2932,69 @@ fn set_overlay_presentation(
     };
     if state == "hidden" || item_count == 0 {
         let _ = window.hide();
+        if let Some(watcher) = app.try_state::<OverlayEdgeWatcher>() {
+            watcher.set_disarmed(0);
+        }
         return result;
     }
 
     let corner = resolve_overlay_corner(&app, overlay_corner.as_deref());
+    if state == "collapsed" {
+        let _ = window.hide();
+        let visibility_mode = settings_path(&app)
+            .ok()
+            .map(|path| overlay_visibility_mode_from_settings_file(&path))
+            .unwrap_or_else(|| "edge-auto-hide".to_string());
+        if let Some(watcher) = app.try_state::<OverlayEdgeWatcher>() {
+            if visibility_mode == "edge-auto-hide" {
+                watcher.arm_edge(item_count, corner, display_id);
+            } else {
+                watcher.set_disarmed(item_count);
+            }
+        }
+        return result;
+    }
+
     let effective_count = item_count.clamp(1, visible_capacity);
-    let (width, height) = if state == "collapsed" {
-        (36.0, 72.0)
-    } else {
-        (
-            OVERLAY_WINDOW_WIDTH,
-            f64::from(overlay_expanded_height(effective_count, max_height)),
-        )
-    };
+    let width = OVERLAY_WINDOW_WIDTH;
+    let height = f64::from(overlay_expanded_height(effective_count, max_height));
     let scale_factor = monitor_ref
         .map(|monitor| monitor.scale_factor())
         .unwrap_or_else(|| window.scale_factor().unwrap_or(1.0));
     let target_size = overlay_target_size(width, height, scale_factor);
 
+    let visibility_mode = settings_path(&app)
+        .ok()
+        .map(|path| overlay_visibility_mode_from_settings_file(&path))
+        .unwrap_or_else(|| "edge-auto-hide".to_string());
+    let edge_auto_hide_enabled = visibility_mode == "edge-auto-hide";
+
     if let Some(monitor) = monitor_ref {
         let work_area = monitor.work_area();
-        let position = if state == "collapsed" {
-            overlay_edge_position_in_work_area(
-                &corner,
-                &work_area.position,
-                &work_area.size,
-                &target_size,
-                scale_factor,
-            )
-        } else {
-            overlay_position_in_work_area(
-                &corner,
-                &work_area.position,
-                &work_area.size,
-                &target_size,
-                scale_factor,
-            )
-        };
+        let position = overlay_position_in_work_area(
+            &corner,
+            &work_area.position,
+            &work_area.size,
+            &target_size,
+            scale_factor,
+        );
         apply_overlay_window_geometry(&window, position, target_size, true);
+        if let Some(watcher) = app.try_state::<OverlayEdgeWatcher>() {
+            watcher.watch_expanded(
+                item_count,
+                position,
+                target_size,
+                scale_factor,
+                edge_auto_hide_enabled,
+            );
+        }
     } else {
         let _ = window.set_size(Size::Logical(LogicalSize::new(width, height)));
         let _ = window.set_always_on_top(true);
         let _ = window.show();
+        if let Some(watcher) = app.try_state::<OverlayEdgeWatcher>() {
+            watcher.set_disarmed(item_count);
+        }
     }
     result
 }
@@ -2682,54 +3031,58 @@ fn reposition_overlay(
     let result = OverlayPresentationResult {
         visible_capacity,
         max_height,
-        display_id,
+        display_id: display_id.clone(),
     };
+
+    let corner = resolve_overlay_corner(&app, overlay_corner.as_deref());
 
     if let Some(window) = app.get_webview_window("overlay") {
         let is_visible = window.is_visible().unwrap_or(false);
-        let corner = resolve_overlay_corner(&app, overlay_corner.as_deref());
-        let scale_factor = monitor_ref
-            .map(|monitor| monitor.scale_factor())
-            .unwrap_or_else(|| window.scale_factor().unwrap_or(1.0));
-        let count = app
-            .try_state::<ShotStore>()
-            .map(|store| overlay_stack_count_from_store(&store))
-            .unwrap_or(1)
-            .clamp(1, visible_capacity);
-        let current_scale = window.scale_factor().unwrap_or(1.0).max(0.1);
-        let is_collapsed = window
-            .outer_size()
-            .ok()
-            .filter(|s| s.width > 0 && s.height > 0)
-            .map(|s| (s.width as f64 / current_scale) < 80.0)
-            .unwrap_or(false);
-        let target_height = f64::from(overlay_expanded_height(count, max_height));
-        let size = if is_collapsed {
-            overlay_target_size(36.0, 72.0, scale_factor)
-        } else {
-            overlay_target_size(OVERLAY_WINDOW_WIDTH, target_height, scale_factor)
-        };
+        if is_visible {
+            let scale_factor = monitor_ref
+                .map(|monitor| monitor.scale_factor())
+                .unwrap_or_else(|| window.scale_factor().unwrap_or(1.0));
+            let active_count = app
+                .try_state::<OverlayEdgeWatcher>()
+                .and_then(|w| w.state.lock().ok().map(|g| g.active_item_count))
+                .filter(|count| *count > 0)
+                .or_else(|| {
+                    app.try_state::<ShotStore>()
+                        .map(|store| overlay_stack_count_from_store(&store))
+                })
+                .unwrap_or(1);
+            let count = active_count.clamp(1, visible_capacity);
+            let target_height = f64::from(overlay_expanded_height(count, max_height));
+            let size = overlay_target_size(OVERLAY_WINDOW_WIDTH, target_height, scale_factor);
 
-        if let Some(monitor) = monitor_ref {
-            let work_area = monitor.work_area();
-            let pos = if is_collapsed {
-                overlay_edge_position_in_work_area(
+            if let Some(monitor) = monitor_ref {
+                let work_area = monitor.work_area();
+                let pos = overlay_position_in_work_area(
                     &corner,
                     &work_area.position,
                     &work_area.size,
                     &size,
                     scale_factor,
-                )
-            } else {
-                overlay_position_in_work_area(
-                    &corner,
-                    &work_area.position,
-                    &work_area.size,
-                    &size,
-                    scale_factor,
-                )
-            };
-            apply_overlay_window_geometry(&window, pos, size, is_visible);
+                );
+                apply_overlay_window_geometry(&window, pos, size, true);
+                let edge_auto_hide_enabled = settings_path(&app)
+                    .ok()
+                    .map(|path| {
+                        overlay_visibility_mode_from_settings_file(&path) == "edge-auto-hide"
+                    })
+                    .unwrap_or(true);
+                if let Some(watcher) = app.try_state::<OverlayEdgeWatcher>() {
+                    watcher.watch_expanded(
+                        active_count,
+                        pos,
+                        size,
+                        scale_factor,
+                        edge_auto_hide_enabled,
+                    );
+                }
+            }
+        } else if let Some(watcher) = app.try_state::<OverlayEdgeWatcher>() {
+            watcher.update_armed_target(corner, display_id);
         }
     }
 
@@ -2743,6 +3096,7 @@ fn show_overlay(
     overlay_corner: Option<String>,
     overlay_display_id: Option<String>,
 ) {
+    let _ = overlay_corner;
     let resolved = resolve_overlay_monitor(&app, overlay_display_id.as_deref());
     let (monitor_ref, display_id) = match resolved.as_ref() {
         Some((monitor, id)) => (Some(monitor), id.clone()),
@@ -2755,48 +3109,20 @@ fn show_overlay(
         max_height,
         display_id,
     };
-
-    if let Some(window) = app.get_webview_window("overlay") {
-        let corner = resolve_overlay_corner(&app, overlay_corner.as_deref());
-        let count = app
-            .try_state::<ShotStore>()
-            .map(|store| overlay_stack_count_from_store(&store))
-            .unwrap_or(1)
-            .clamp(1, visible_capacity);
-        let target_height = f64::from(overlay_expanded_height(count, max_height));
-        let scale_factor = monitor_ref
-            .map(|monitor| monitor.scale_factor())
-            .unwrap_or_else(|| window.scale_factor().unwrap_or(1.0));
-        let target_size = overlay_target_size(OVERLAY_WINDOW_WIDTH, target_height, scale_factor);
-
-        if let Some(monitor) = monitor_ref {
-            let work_area = monitor.work_area();
-            let pos = overlay_position_in_work_area(
-                &corner,
-                &work_area.position,
-                &work_area.size,
-                &target_size,
-                scale_factor,
-            );
-            apply_overlay_window_geometry(&window, pos, target_size, true);
-        } else {
-            set_window_capture_exclusion(&window, false);
-            let _ = window.set_size(Size::Logical(LogicalSize::new(
-                OVERLAY_WINDOW_WIDTH,
-                target_height,
-            )));
-            let _ = window.set_always_on_top(true);
-            let _ = window.show();
-        }
-        let _ = app.emit("overlay-metrics-changed", &metrics);
-        let _ = app.emit("result-overlay-opened", ());
+    if let Some(watcher) = app.try_state::<OverlayEdgeWatcher>() {
+        watcher.clear_edge_reveal_marker();
     }
+    let _ = app.emit("overlay-metrics-changed", &metrics);
+    let _ = app.emit("result-overlay-opened", ());
 }
 
 #[tauri::command]
 fn hide_overlay(app: AppHandle) {
     if let Some(window) = app.get_webview_window("overlay") {
         let _ = window.hide();
+    }
+    if let Some(watcher) = app.try_state::<OverlayEdgeWatcher>() {
+        watcher.set_disarmed(0);
     }
 }
 
@@ -2806,45 +3132,11 @@ fn toggle_overlay(
     overlay_corner: Option<String>,
     overlay_display_id: Option<String>,
 ) {
-    if let Some(window) = app.get_webview_window("overlay") {
-        set_window_capture_exclusion(&window, false);
-        if !window.is_visible().unwrap_or(false) {
-            let resolved = resolve_overlay_monitor(&app, overlay_display_id.as_deref());
-            let (monitor_ref, _) = match resolved.as_ref() {
-                Some((monitor, id)) => (Some(monitor), id.as_str()),
-                None => (None, "primary"),
-            };
-            let max_height = overlay_max_height_for_monitor(monitor_ref);
-            let visible_capacity = overlay_visible_capacity(max_height);
-            let count = app
-                .try_state::<ShotStore>()
-                .map(|store| overlay_stack_count_from_store(&store))
-                .unwrap_or(1)
-                .clamp(1, visible_capacity);
-            let corner = resolve_overlay_corner(&app, overlay_corner.as_deref());
-            let target_height = f64::from(overlay_expanded_height(count, max_height));
-            let scale_factor = monitor_ref
-                .map(|monitor| monitor.scale_factor())
-                .unwrap_or_else(|| window.scale_factor().unwrap_or(1.0));
-            let target_size =
-                overlay_target_size(OVERLAY_WINDOW_WIDTH, target_height, scale_factor);
-            if let Some(monitor) = monitor_ref {
-                let work_area = monitor.work_area();
-                let pos = overlay_position_in_work_area(
-                    &corner,
-                    &work_area.position,
-                    &work_area.size,
-                    &target_size,
-                    scale_factor,
-                );
-                apply_overlay_window_geometry(&window, pos, target_size, true);
-            } else {
-                let _ = window.set_always_on_top(true);
-                let _ = window.show();
-            }
-        }
-        let _ = app.emit("result-overlay-toggle-requested", ());
+    let _ = (overlay_corner, overlay_display_id);
+    if let Some(watcher) = app.try_state::<OverlayEdgeWatcher>() {
+        watcher.clear_edge_reveal_marker();
     }
+    let _ = app.emit("result-overlay-toggle-requested", ());
 }
 
 fn restore_main_window(app: &AppHandle) {
@@ -3234,10 +3526,12 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(ShotStore::default())
         .manage(FrozenCaptureState::default())
+        .manage(OverlayEdgeWatcher::default())
         .manage(RegisteredShortcuts::default())
         .manage(auth::AccessGate::default())
         .setup(|app| {
             clear_capture_exclusion(app.handle());
+            spawn_overlay_edge_watcher(app.handle().clone());
             if let (Some(window), Some(icon)) =
                 (app.get_webview_window("main"), app.default_window_icon())
             {
@@ -4046,6 +4340,97 @@ mod tests {
 
         let clamped = r#"{ "shotSettings": { "captureDelayMs": 999999 } }"#;
         assert_eq!(capture_delay_ms_from_settings_json(clamped), 10_000);
+        assert_eq!(
+            overlay_visibility_mode_from_settings_json("{}"),
+            "edge-auto-hide"
+        );
+        assert_eq!(
+            overlay_visibility_mode_from_settings_json(
+                r#"{ "shotSettings": { "overlayVisibilityMode": "always-visible" } }"#
+            ),
+            "always-visible"
+        );
+        assert_eq!(
+            overlay_visibility_mode_from_settings_json(
+                r#"{ "shotSettings": { "overlayVisibilityMode": "shortcut-only" } }"#
+            ),
+            "shortcut-only"
+        );
+    }
+
+    #[test]
+    fn overlay_edge_hot_zone_and_flush_expanded_geometry_have_no_dead_gap() {
+        let wa_pos = PhysicalPosition { x: 0, y: 0 };
+        let wa_size = PhysicalSize {
+            width: 1920,
+            height: 1040,
+        };
+        let win_size = PhysicalSize {
+            width: 274,
+            height: 386,
+        };
+
+        let left_pos =
+            overlay_position_in_work_area("bottom-left", &wa_pos, &wa_size, &win_size, 1.0);
+        assert_eq!(left_pos.x, 0);
+        assert!(cursor_in_overlay_edge_zone(
+            (0, 500),
+            "bottom-left",
+            &wa_pos,
+            &wa_size,
+            1.0
+        ));
+        assert!(cursor_in_overlay_edge_zone(
+            (5, 500),
+            "bottom-left",
+            &wa_pos,
+            &wa_size,
+            1.0
+        ));
+        assert!(!cursor_in_overlay_edge_zone(
+            (6, 500),
+            "bottom-left",
+            &wa_pos,
+            &wa_size,
+            1.0
+        ));
+        assert!(!cursor_in_overlay_edge_zone(
+            (200, 500),
+            "bottom-left",
+            &wa_pos,
+            &wa_size,
+            1.0
+        ));
+        assert!(cursor_in_expanded_overlay_zone(
+            (0, left_pos.y + 10),
+            &left_pos,
+            &win_size,
+            16
+        ));
+        assert!(!cursor_in_expanded_overlay_zone(
+            (400, left_pos.y + 10),
+            &left_pos,
+            &win_size,
+            16
+        ));
+
+        let right_pos =
+            overlay_position_in_work_area("bottom-right", &wa_pos, &wa_size, &win_size, 1.0);
+        assert_eq!(right_pos.x, 1920 - 274);
+        assert!(cursor_in_overlay_edge_zone(
+            (1919, 500),
+            "bottom-right",
+            &wa_pos,
+            &wa_size,
+            1.0
+        ));
+        assert!(!cursor_in_overlay_edge_zone(
+            (1900, 500),
+            "bottom-right",
+            &wa_pos,
+            &wa_size,
+            1.0
+        ));
     }
 
     #[test]

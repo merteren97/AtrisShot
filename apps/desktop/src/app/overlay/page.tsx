@@ -9,7 +9,7 @@ import {
   type MouseEvent,
   type PointerEvent,
 } from "react";
-import { Copy, Edit3, Image, PanelLeftClose, PanelLeftOpen, PanelRightOpen, X } from "lucide-react";
+import { Copy, Edit3, Image, PanelLeftClose, X } from "lucide-react";
 import type { ShotHistoryEntry, ShotSettings } from "@atris-shot/shot-core";
 import { DEFAULT_SHOT_SETTINGS } from "@atris-shot/shot-core";
 import { Button } from "@/components/ui/button";
@@ -19,7 +19,7 @@ import { getShotImageDataUrl } from "@/lib/shot-image-cache";
 import { useUiPreferences } from "@/lib/ui-preferences";
 
 const AUTO_HIDE_DELAY_MS = 4_000;
-const POINTER_LEAVE_DELAY_MS = 500;
+const POINTER_LEAVE_DELAY_MS = 450;
 const SHOT_DRAG_THRESHOLD_PX = 7;
 const OVERLAY_CARD_HEIGHT = 175;
 const OVERLAY_CARD_GAP = 12;
@@ -122,6 +122,7 @@ export default function OverlayPage({ onPreview }: OverlayPageProps = {}) {
   const entriesRef = useRef(entries);
   const settingsRef = useRef(settings);
   const presentationRef = useRef(presentation);
+  const manualPinnedRef = useRef(manualPinned);
   const visibleCapacityRef = useRef(visibleCapacity);
   const isPointerInsideRef = useRef(false);
   const isDraggingRef = useRef(false);
@@ -138,6 +139,10 @@ export default function OverlayPage({ onPreview }: OverlayPageProps = {}) {
   useEffect(() => {
     presentationRef.current = presentation;
   }, [presentation]);
+
+  useEffect(() => {
+    manualPinnedRef.current = manualPinned;
+  }, [manualPinned]);
 
   useEffect(() => {
     visibleCapacityRef.current = visibleCapacity;
@@ -176,6 +181,7 @@ export default function OverlayPage({ onPreview }: OverlayPageProps = {}) {
   const revealForCapture = useCallback((count = entriesRef.current.length) => {
     clearTimer();
     setManualPinned(false);
+    isPointerInsideRef.current = false;
     setPresentation("expanded");
     if (count > 0) {
       void nativeRuntime
@@ -233,6 +239,7 @@ export default function OverlayPage({ onPreview }: OverlayPageProps = {}) {
       if (entriesRef.current.length > 0) revealForCapture(entriesRef.current.length);
     }).then((dispose) => disposers.push(dispose));
     void nativeRuntime.onResultOverlayToggleRequested(() => {
+      if (entriesRef.current.length === 0) return;
       clearTimer();
       const collapsed = settingsRef.current.overlayVisibilityMode === "shortcut-only" ? "hidden" : "collapsed";
       setPresentation((current) => {
@@ -243,6 +250,26 @@ export default function OverlayPage({ onPreview }: OverlayPageProps = {}) {
         setManualPinned(true);
         return "expanded";
       });
+    }).then((dispose) => disposers.push(dispose));
+    void nativeRuntime.onResultOverlayEdgeReveal(() => {
+      if (
+        entriesRef.current.length === 0 ||
+        settingsRef.current.overlayVisibilityMode !== "edge-auto-hide"
+      ) return;
+      clearTimer();
+      setManualPinned(false);
+      isPointerInsideRef.current = true;
+      setPresentation("expanded");
+    }).then((dispose) => disposers.push(dispose));
+    void nativeRuntime.onResultOverlayPointerLeft(() => {
+      if (
+        isDraggingRef.current ||
+        manualPinnedRef.current ||
+        settingsRef.current.overlayVisibilityMode !== "edge-auto-hide"
+      ) return;
+      isPointerInsideRef.current = false;
+      clearTimer();
+      setPresentation("collapsed");
     }).then((dispose) => disposers.push(dispose));
     void nativeRuntime.onOverlayMetricsChanged((metrics) => {
       const prevCapacity = visibleCapacityRef.current;
@@ -322,6 +349,10 @@ export default function OverlayPage({ onPreview }: OverlayPageProps = {}) {
   useEffect(() => {
     clearTimer();
     setManualPinned(false);
+    if (entriesRef.current.length === 0) {
+      setPresentation("hidden");
+      return;
+    }
     setPresentation(settings.overlayVisibilityMode === "always-visible" ? "expanded" : collapsedState());
   }, [clearTimer, collapsedState, settings.overlayVisibilityMode]);
 
@@ -374,40 +405,7 @@ export default function OverlayPage({ onPreview }: OverlayPageProps = {}) {
     }
   }, [scheduleAutoHide]);
 
-  if (presentation === "hidden") return null;
-
-  if (presentation === "collapsed") {
-    const isRightEdge = settings.overlayCorner.endsWith("right");
-    const ChevronIcon = isRightEdge ? PanelLeftOpen : PanelRightOpen;
-    return (
-      <main
-        className="fixed inset-0 flex h-full w-full items-center justify-center bg-transparent select-none"
-        onMouseEnter={() => {
-          isPointerInsideRef.current = true;
-          clearTimer();
-          setPresentation("expanded");
-        }}
-      >
-        <button
-          type="button"
-          onClick={() => {
-            clearTimer();
-            setPresentation("expanded");
-          }}
-          aria-label={text.open}
-          title={text.open}
-          className="relative flex h-14 w-6 flex-col items-center justify-center gap-1 rounded-full border border-border/75 bg-popover/95 text-foreground shadow-md shadow-black/25 ring-1 ring-inset ring-white/10 transition-transform duration-150 hover:scale-105 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        >
-          <ChevronIcon className="h-3.5 w-3.5 text-muted-foreground" />
-          {entries.length > 0 && (
-            <span className="flex h-4 min-w-4 items-center justify-center rounded-full bg-primary px-1 text-[10px] font-semibold leading-none text-primary-foreground">
-              {entries.length}
-            </span>
-          )}
-        </button>
-      </main>
-    );
-  }
+  if (presentation !== "expanded" || entries.length === 0) return null;
 
   const visibleEntries = entries.slice(-visibleCapacity);
   const hiddenCount = Math.max(0, entries.length - visibleEntries.length);
