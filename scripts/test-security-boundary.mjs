@@ -100,6 +100,10 @@ assert.deepEqual(overlayDragCapability.permissions.sort(), [
 assert.match(tauriBuild, /AppManifest::new\(\)\.commands\(APP_COMMANDS\)/);
 assert.match(tauriBuild, /"read_shot_data_url"/);
 assert.match(tauriBuild, /"store_session_token"/);
+assert.match(tauriBuild, /"reposition_overlay"/);
+assert.match(tauriBuild, /"get_overlay_metrics"/);
+assert.match(tauriBuild, /"get_frozen_capture_frame"/);
+assert.match(tauriBuild, /"refresh_capture_overlay"/);
 assert.deepEqual(mainCommandsCapability.windows, ["main"]);
 assert.deepEqual(captureCommandsCapability.windows, ["capture"]);
 assert.deepEqual(overlayCommandsCapability.windows, ["overlay"]);
@@ -117,10 +121,24 @@ const forbiddenOutsideMain = [
   "allow-delete-shot",
   "allow-delete-shots",
   "allow-clear-shot-history",
+  "allow-prune-shot-history",
 ];
 for (const capability of [captureCommandsCapability, overlayCommandsCapability, editorCommandsCapability]) {
   for (const forbidden of forbiddenOutsideMain) {
     assert.ok(!capability.permissions.includes(forbidden), `${forbidden} must stay main-window-only`);
+  }
+}
+for (const cmd of ["allow-reposition-overlay", "allow-get-overlay-metrics"]) {
+  assert.ok(mainCommandsCapability.permissions.includes(cmd), `${cmd} must be allowed on main window`);
+  assert.ok(overlayCommandsCapability.permissions.includes(cmd), `${cmd} must be allowed on overlay window`);
+  for (const capability of [defaultCapability, captureCommandsCapability, editorCommandsCapability]) {
+    assert.ok(!capability.permissions.includes(cmd), `${cmd} must not be exposed outside main/overlay`);
+  }
+}
+for (const cmd of ["allow-get-frozen-capture-frame", "allow-refresh-capture-overlay"]) {
+  assert.ok(captureCommandsCapability.permissions.includes(cmd), `${cmd} must be allowed on capture window`);
+  for (const capability of [defaultCapability, mainCommandsCapability, overlayCommandsCapability, editorCommandsCapability]) {
+    assert.ok(!capability.permissions.includes(cmd), `${cmd} must stay capture-window-only`);
   }
 }
 for (const forbidden of [

@@ -10,8 +10,10 @@ export interface ShotSettings {
   clipboardMode: ClipboardMode;
   postCaptureAction: PostCaptureAction;
   overlayCorner: OverlayCorner;
+  overlayDisplayId: string;
   overlayVisibilityMode: OverlayVisibilityMode;
   overlayShortcut: string;
+  freezeScreenOnCapture: boolean;
   includeCursor: boolean;
   captureDelayMs: number;
   historyLimit: number;
@@ -35,9 +37,17 @@ export interface VirtualDisplayBounds {
   height: number;
 }
 
+export interface OverlayPresentationResult {
+  visibleCapacity: number;
+  maxHeight: number;
+  displayId: string;
+}
+
 export interface CaptureOverlayOpenedPayload {
   displays: DisplayInfo[];
   bounds: VirtualDisplayBounds;
+  frozen?: boolean;
+  sessionId?: string;
 }
 
 export interface CaptureRegion {
@@ -99,9 +109,11 @@ export interface CaptureRequest {
   clipboardMode?: ClipboardMode;
   postCaptureAction?: PostCaptureAction;
   overlayCorner?: OverlayCorner;
+  overlayDisplayId?: string;
   includeCursor?: boolean;
   captureDelayMs?: number;
   historyLimit?: number;
+  sessionId?: string;
 }
 
 export interface CaptureResult {
@@ -121,8 +133,10 @@ export const DEFAULT_SHOT_SETTINGS: ShotSettings = {
   clipboardMode: "off",
   postCaptureAction: "corner-overlay",
   overlayCorner: "bottom-left",
+  overlayDisplayId: "primary",
   overlayVisibilityMode: "edge-auto-hide",
   overlayShortcut: "Ctrl+Shift+O",
+  freezeScreenOnCapture: true,
   includeCursor: false,
   captureDelayMs: 0,
   historyLimit: 100,

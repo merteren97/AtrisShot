@@ -10,6 +10,7 @@ import type {
   CaptureRequest,
   CaptureResult,
   DisplayInfo,
+  OverlayPresentationResult,
   ShotHistoryEntry,
   ShotHistoryEvent,
   WindowTarget,
@@ -114,18 +115,43 @@ export const nativeRuntime = {
     invoke<string>("save_shortcut", { shortcut, previousShortcut }),
   saveOverlayShortcut: (shortcut: string, previousShortcut?: string) =>
     invoke<string>("save_overlay_shortcut", { shortcut, previousShortcut }),
-  showOverlay: (overlayCorner?: string) => invoke<void>("show_overlay", { overlayCorner }),
-  setOverlayStackSize: (itemCount: number, overlayCorner?: string) =>
-    invoke<void>("set_overlay_stack_size", { itemCount, overlayCorner }),
+  showOverlay: (overlayCorner?: string, overlayDisplayId?: string) =>
+    invoke<void>("show_overlay", { overlayCorner, overlayDisplayId }),
+  setOverlayStackSize: (itemCount: number, overlayCorner?: string, overlayDisplayId?: string) =>
+    invoke<OverlayPresentationResult>("set_overlay_stack_size", { itemCount, overlayCorner, overlayDisplayId }),
   setOverlayPresentation: (
     itemCount: number,
     state: "expanded" | "collapsed" | "hidden",
     overlayCorner?: string,
-  ) => invoke<void>("set_overlay_presentation", { itemCount, state, overlayCorner }),
+    overlayDisplayId?: string,
+  ) =>
+    isNativeRuntime()
+      ? invoke<OverlayPresentationResult>("set_overlay_presentation", {
+          itemCount,
+          state,
+          overlayCorner,
+          overlayDisplayId,
+        })
+      : Promise.resolve({ visibleCapacity: 5, maxHeight: 984, displayId: overlayDisplayId || "primary" }),
+  repositionOverlay: (overlayCorner?: string, overlayDisplayId?: string) =>
+    isNativeRuntime()
+      ? invoke<OverlayPresentationResult>("reposition_overlay", { overlayCorner, overlayDisplayId })
+      : Promise.resolve({ visibleCapacity: 5, maxHeight: 984, displayId: overlayDisplayId || "primary" }),
+  getOverlayMetrics: (overlayDisplayId?: string) =>
+    isNativeRuntime()
+      ? invoke<OverlayPresentationResult>("get_overlay_metrics", { overlayDisplayId })
+      : Promise.resolve({ visibleCapacity: 5, maxHeight: 984, displayId: overlayDisplayId || "primary" }),
   hideOverlay: () => invoke<void>("hide_overlay"),
-  toggleOverlay: (overlayCorner?: string) => invoke<void>("toggle_overlay", { overlayCorner }),
+  toggleOverlay: (overlayCorner?: string, overlayDisplayId?: string) =>
+    invoke<void>("toggle_overlay", { overlayCorner, overlayDisplayId }),
   showCaptureOverlay: () => invoke<void>("show_capture_overlay"),
   hideCaptureOverlay: () => invoke<void>("hide_capture_overlay"),
+  getFrozenCaptureFrame: (sessionId?: string) =>
+    isNativeRuntime()
+      ? invoke<string | null>("get_frozen_capture_frame", { sessionId })
+      : Promise.resolve(null),
+  refreshCaptureOverlay: () =>
+    isNativeRuntime() ? invoke<void>("refresh_capture_overlay") : Promise.resolve(),
   openMainWindow: () => invoke<void>("open_main_window"),
   openEditorWindow: (id: string, mode: EditorOpenMode = "edit") =>
     invoke<void>("open_editor_window", { id, mode }),
@@ -159,6 +185,8 @@ export const nativeRuntime = {
     listen("result-overlay-opened", callback),
   onResultOverlayToggleRequested: (callback: () => void) =>
     listen("result-overlay-toggle-requested", callback),
+  onOverlayMetricsChanged: (callback: (metrics: OverlayPresentationResult) => void) =>
+    listen<OverlayPresentationResult>("overlay-metrics-changed", (event) => callback(event.payload)),
   onShotDeleted: (callback: (payload: { id: string }) => void) =>
     listen<{ id: string }>("shot-deleted", (event) => callback(event.payload)),
   onShotHistoryCleared: (callback: () => void) =>

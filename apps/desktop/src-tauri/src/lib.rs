@@ -9,7 +9,10 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock,
+    },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -39,7 +42,35 @@ struct RegisteredShortcuts {
     overlay: Arc<Mutex<Option<Shortcut>>>,
 }
 
+struct FrozenCaptureSession {
+    session_id: String,
+    image: RgbaImage,
+    bounds: VirtualDisplayBounds,
+    windows: Vec<WindowTarget>,
+    preview_data_url: String,
+}
+
+#[derive(Default)]
+struct FrozenCaptureState(Mutex<Option<FrozenCaptureSession>>);
+
 static CAPTURE_HIDDEN_WINDOWS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+static CAPTURE_OVERLAY_OPENING: AtomicBool = AtomicBool::new(false);
+
+struct CaptureOverlayOpeningGuard;
+
+impl Drop for CaptureOverlayOpeningGuard {
+    fn drop(&mut self) {
+        CAPTURE_OVERLAY_OPENING.store(false, Ordering::SeqCst);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct OverlayPresentationResult {
+    visible_capacity: u32,
+    max_height: u32,
+    display_id: String,
+}
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -68,6 +99,8 @@ struct VirtualDisplayBounds {
 struct CaptureOverlayOpenedPayload {
     displays: Vec<DisplayInfo>,
     bounds: VirtualDisplayBounds,
+    frozen: bool,
+    session_id: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -99,6 +132,8 @@ struct CaptureRequest {
     clipboard_mode: Option<String>,
     post_capture_action: Option<String>,
     overlay_corner: Option<String>,
+    overlay_display_id: Option<String>,
+    session_id: Option<String>,
     include_cursor: Option<bool>,
     capture_delay_ms: Option<u64>,
     history_limit: Option<usize>,
@@ -258,6 +293,67 @@ fn overlay_shortcut_from_settings_file(path: &Path) -> Option<String> {
     fs::read_to_string(path)
         .ok()
         .and_then(|contents| overlay_shortcut_from_settings_json(&contents))
+}
+
+fn overlay_display_id_from_settings_json(contents: &str) -> String {
+    shortcut_value_from_settings_json(contents, "overlayDisplayId")
+        .unwrap_or_else(|| "primary".to_string())
+}
+
+fn overlay_display_id_from_settings_file(path: &Path) -> String {
+    fs::read_to_string(path)
+        .ok()
+        .map(|contents| overlay_display_id_from_settings_json(&contents))
+        .unwrap_or_else(|| "primary".to_string())
+}
+
+fn overlay_corner_from_settings_json(contents: &str) -> String {
+    shortcut_value_from_settings_json(contents, "overlayCorner")
+        .unwrap_or_else(|| "bottom-left".to_string())
+}
+
+fn overlay_corner_from_settings_file(path: &Path) -> String {
+    fs::read_to_string(path)
+        .ok()
+        .map(|contents| overlay_corner_from_settings_json(&contents))
+        .unwrap_or_else(|| "bottom-left".to_string())
+}
+
+fn freeze_screen_from_settings_json(contents: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(contents) else {
+        return true;
+    };
+    value
+        .get("shotSettings")
+        .and_then(|settings| settings.get("freezeScreenOnCapture"))
+        .and_then(|flag| flag.as_bool())
+        .unwrap_or(true)
+}
+
+fn freeze_screen_from_settings_file(path: &Path) -> bool {
+    fs::read_to_string(path)
+        .ok()
+        .map(|contents| freeze_screen_from_settings_json(&contents))
+        .unwrap_or(true)
+}
+
+fn capture_delay_ms_from_settings_json(contents: &str) -> u64 {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(contents) else {
+        return 0;
+    };
+    value
+        .get("shotSettings")
+        .and_then(|settings| settings.get("captureDelayMs"))
+        .and_then(|delay| delay.as_u64())
+        .unwrap_or(0)
+        .min(10_000)
+}
+
+fn capture_delay_ms_from_settings_file(path: &Path) -> u64 {
+    fs::read_to_string(path)
+        .ok()
+        .map(|contents| capture_delay_ms_from_settings_json(&contents))
+        .unwrap_or(0)
 }
 
 fn validate_custom_save_folder(folder: &str) -> Result<PathBuf, String> {
@@ -457,7 +553,235 @@ fn virtual_display_bounds(displays: &[DisplayInfo]) -> Option<(i32, i32, u32, u3
     ))
 }
 
+#[cfg(target_os = "windows")]
+fn capture_virtual_desktop_gdi(
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> Result<RgbaImage, String> {
+    use windows_sys::Win32::{
+        Foundation::HWND,
+        Graphics::Gdi::{
+            BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
+            SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS,
+            HBITMAP, HDC, HGDIOBJ, SRCCOPY,
+        },
+    };
+
+    if width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 {
+        return Err("Capture dimensions must be positive and fit within Win32 limits.".to_string());
+    }
+
+    struct ScreenDcGuard(HDC);
+    impl Drop for ScreenDcGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = ReleaseDC(std::ptr::null_mut() as HWND, self.0);
+                }
+            }
+        }
+    }
+
+    struct MemDcGuard(HDC);
+    impl Drop for MemDcGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = DeleteDC(self.0);
+                }
+            }
+        }
+    }
+
+    struct BitmapGuard(HBITMAP);
+    impl Drop for BitmapGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = DeleteObject(self.0 as HGDIOBJ);
+                }
+            }
+        }
+    }
+
+    unsafe {
+        let screen_dc = GetDC(std::ptr::null_mut());
+        if screen_dc.is_null() {
+            return Err("Failed to acquire screen device context.".to_string());
+        }
+        let _screen_dc = ScreenDcGuard(screen_dc);
+
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc.is_null() {
+            return Err("Failed to create compatible memory device context.".to_string());
+        }
+        let _mem_dc = MemDcGuard(mem_dc);
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                biHeight: -(height as i32), // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            },
+            bmiColors: [std::mem::zeroed(); 1],
+        };
+
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let bitmap = CreateDIBSection(
+            screen_dc,
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits,
+            std::ptr::null_mut(),
+            0,
+        );
+        if bitmap.is_null() || bits.is_null() {
+            return Err("Failed to create DIB section for screen capture.".to_string());
+        }
+        let _bitmap = BitmapGuard(bitmap);
+
+        let previous = SelectObject(mem_dc, bitmap as HGDIOBJ);
+        let blt_ok = BitBlt(
+            mem_dc,
+            0,
+            0,
+            width as i32,
+            height as i32,
+            screen_dc,
+            x,
+            y,
+            SRCCOPY | CAPTUREBLT,
+        );
+        if !previous.is_null() {
+            let _ = SelectObject(mem_dc, previous);
+        }
+        if blt_ok == 0 {
+            return Err("GDI BitBlt screen capture failed.".to_string());
+        }
+
+        let pixel_count = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| "Capture dimensions overflow.".to_string())?;
+        let byte_count = pixel_count
+            .checked_mul(4)
+            .ok_or_else(|| "Capture buffer size overflow.".to_string())?;
+        let bgra = std::slice::from_raw_parts(bits as *const u8, byte_count);
+        let mut rgba = vec![0_u8; byte_count];
+        for (src, dst) in bgra.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = 255;
+        }
+        RgbaImage::from_raw(width, height, rgba)
+            .ok_or_else(|| "Failed to construct RGBA image from GDI buffer.".to_string())
+    }
+}
+
+fn capture_virtual_bounds_image(
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> Result<RgbaImage, String> {
+    #[cfg(target_os = "windows")]
+    if let Ok(image) = capture_virtual_desktop_gdi(x, y, width, height) {
+        return Ok(image);
+    }
+    let region = CaptureRegion {
+        display_id: "virtual".to_string(),
+        x,
+        y,
+        width,
+        height,
+    };
+    capture_virtual_region_screens(&region)
+}
+
+fn crop_from_virtual_image(
+    image: &RgbaImage,
+    bounds: &VirtualDisplayBounds,
+    region: &CaptureRegion,
+) -> Result<RgbaImage, String> {
+    let bounds_right = bounds.x.saturating_add(bounds.width as i32);
+    let bounds_bottom = bounds.y.saturating_add(bounds.height as i32);
+    let region_right = region.x.saturating_add(region.width as i32);
+    let region_bottom = region.y.saturating_add(region.height as i32);
+    let left = region.x.max(bounds.x);
+    let top = region.y.max(bounds.y);
+    let right = region_right.min(bounds_right);
+    let bottom = region_bottom.min(bounds_bottom);
+    if right <= left || bottom <= top {
+        return Err(
+            "The requested capture region is outside the frozen desktop snapshot.".to_string(),
+        );
+    }
+    let mut output = RgbaImage::from_pixel(
+        region.width.max(1),
+        region.height.max(1),
+        Rgba([0, 0, 0, 255]),
+    );
+    let copy_w = (right - left) as u32;
+    let copy_h = (bottom - top) as u32;
+    let src_x0 = (left - bounds.x) as u32;
+    let src_y0 = (top - bounds.y) as u32;
+    let dst_x0 = (left - region.x) as u32;
+    let dst_y0 = (top - region.y) as u32;
+    for dy in 0..copy_h {
+        for dx in 0..copy_w {
+            if src_x0 + dx < image.width() && src_y0 + dy < image.height() {
+                output.put_pixel(
+                    dst_x0 + dx,
+                    dst_y0 + dy,
+                    *image.get_pixel(src_x0 + dx, src_y0 + dy),
+                );
+            }
+        }
+    }
+    Ok(output)
+}
+
+fn encode_frozen_preview_data_url(image: &RgbaImage) -> Result<String, String> {
+    let width = image.width();
+    let height = image.height();
+    let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
+    for pixel in image.pixels() {
+        rgb.push(pixel[0]);
+        rgb.push(pixel[1]);
+        rgb.push(pixel[2]);
+    }
+    let mut buffer = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buffer, 88);
+    encoder
+        .encode(&rgb, width, height, image::ColorType::Rgb8)
+        .map_err(|error| error.to_string())?;
+    Ok(format!("data:image/jpeg;base64,{}", base64_encode(&buffer)))
+}
+
 fn capture_virtual_region(region: &CaptureRegion) -> Result<RgbaImage, String> {
+    #[cfg(target_os = "windows")]
+    if let Ok(image) = capture_virtual_desktop_gdi(
+        region.x,
+        region.y,
+        region.width.max(1),
+        region.height.max(1),
+    ) {
+        return Ok(image);
+    }
+    capture_virtual_region_screens(region)
+}
+
+fn capture_virtual_region_screens(region: &CaptureRegion) -> Result<RgbaImage, String> {
     let screens = capturable_screens()?;
     let mut output = RgbaImage::from_pixel(
         region.width.max(1),
@@ -510,18 +834,37 @@ fn capture_hidden_windows_store() -> &'static Mutex<Vec<String>> {
     CAPTURE_HIDDEN_WINDOWS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+fn set_window_capture_exclusion(window: &tauri::WebviewWindow, exclude: bool) {
+    let _ = (window, exclude);
+    #[cfg(target_os = "windows")]
+    if let Ok(hwnd) = window.hwnd() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+        };
+        let affinity = if exclude {
+            WDA_EXCLUDEFROMCAPTURE
+        } else {
+            WDA_NONE
+        };
+        unsafe {
+            let _ = SetWindowDisplayAffinity(hwnd.0 as _, affinity);
+        }
+    }
+}
+
+#[allow(dead_code)]
 fn configure_capture_exclusion(app: &AppHandle) {
+    for label in ["main", "editor", "overlay"] {
+        if let Some(window) = app.get_webview_window(label) {
+            set_window_capture_exclusion(&window, true);
+        }
+    }
+}
+
+fn clear_capture_exclusion(app: &AppHandle) {
     for label in ["main", "editor", "overlay", "capture"] {
-        if let Some(_window) = app.get_webview_window(label) {
-            #[cfg(target_os = "windows")]
-            if let Ok(hwnd) = _window.hwnd() {
-                use windows_sys::Win32::UI::WindowsAndMessaging::{
-                    SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
-                };
-                unsafe {
-                    let _ = SetWindowDisplayAffinity(hwnd.0 as _, WDA_EXCLUDEFROMCAPTURE);
-                }
-            }
+        if let Some(window) = app.get_webview_window(label) {
+            set_window_capture_exclusion(&window, false);
         }
     }
 }
@@ -535,24 +878,30 @@ fn flush_capture_compositor() {
     thread::sleep(Duration::from_millis(24));
 }
 
-fn hide_internal_windows_for_capture(app: &AppHandle) {
-    configure_capture_exclusion(app);
+fn hide_internal_windows_for_capture(app: &AppHandle) -> usize {
     let Ok(mut hidden_labels) = capture_hidden_windows_store().lock() else {
-        return;
+        return 0;
     };
     if !hidden_labels.is_empty() {
-        return;
+        return hidden_labels.len();
     }
+    let mut newly_hidden = Vec::new();
     for label in ["main", "editor", "overlay"] {
         let Some(window) = app.get_webview_window(label) else {
             continue;
         };
         if window.is_visible().unwrap_or(false) {
+            set_window_capture_exclusion(&window, true);
             let _ = window.hide();
-            hidden_labels.push(label.to_string());
+            newly_hidden.push(label.to_string());
         }
     }
-    flush_capture_compositor();
+    let count = newly_hidden.len();
+    *hidden_labels = newly_hidden;
+    if count > 0 {
+        flush_capture_compositor();
+    }
+    count
 }
 
 fn restore_internal_windows_after_capture(app: &AppHandle) {
@@ -564,33 +913,75 @@ fn restore_internal_windows_after_capture_inner(app: &AppHandle, include_overlay
         .lock()
         .map(|mut hidden_labels| std::mem::take(&mut *hidden_labels))
         .unwrap_or_default();
+    let had_labels = !labels.is_empty();
     for label in labels {
         if !include_overlay && label == "overlay" {
+            if let Some(window) = app.get_webview_window(&label) {
+                set_window_capture_exclusion(&window, false);
+            }
             continue;
         }
         if let Some(window) = app.get_webview_window(&label) {
+            set_window_capture_exclusion(&window, false);
             let _ = window.show();
         }
     }
-    flush_capture_compositor();
+    clear_capture_exclusion(app);
+    if had_labels {
+        flush_capture_compositor();
+    }
 }
 
 #[cfg(target_os = "windows")]
-fn window_target_at_cursor_native() -> Option<WindowTarget> {
+fn cursor_position_native() -> Option<(i32, i32)> {
+    use windows_sys::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
+    unsafe {
+        let mut point = POINT { x: 0, y: 0 };
+        if GetCursorPos(&mut point) != 0 {
+            Some((point.x, point.y))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn cursor_position_native() -> Option<(i32, i32)> {
+    None
+}
+
+fn window_target_at_point_from_snapshot(
+    windows: &[WindowTarget],
+    x: i32,
+    y: i32,
+) -> Option<WindowTarget> {
+    windows
+        .iter()
+        .find(|target| {
+            let r = &target.region;
+            x >= r.x
+                && x < r.x.saturating_add(r.width as i32)
+                && y >= r.y
+                && y < r.y.saturating_add(r.height as i32)
+        })
+        .cloned()
+}
+
+#[cfg(target_os = "windows")]
+fn snapshot_visible_windows_native() -> Vec<WindowTarget> {
     use windows_sys::Win32::{
-        Foundation::{HWND, LPARAM, POINT, RECT},
+        Foundation::{HWND, LPARAM, RECT},
         Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS},
         UI::WindowsAndMessaging::{
-            EnumWindows, GetCursorPos, GetWindow, GetWindowLongW, GetWindowTextLengthW,
-            GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE,
-            GW_OWNER, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+            EnumWindows, GetWindow, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW,
+            GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE, GW_OWNER,
+            WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
         },
     };
 
-    struct SearchState {
-        point: POINT,
+    struct CollectState {
         process_id: u32,
-        target: Option<WindowTarget>,
+        windows: Vec<WindowTarget>,
     }
 
     unsafe fn title(hwnd: HWND) -> String {
@@ -627,7 +1018,7 @@ fn window_target_at_cursor_native() -> Option<WindowTarget> {
     }
 
     unsafe extern "system" fn visit(hwnd: HWND, parameter: LPARAM) -> i32 {
-        let state = &mut *(parameter as *mut SearchState);
+        let state = &mut *(parameter as *mut CollectState);
         if hwnd.is_null() || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
             return 1;
         }
@@ -654,19 +1045,12 @@ fn window_target_at_cursor_native() -> Option<WindowTarget> {
         let Some(rect) = frame_bounds(hwnd) else {
             return 1;
         };
-        if state.point.x < rect.left
-            || state.point.x >= rect.right
-            || state.point.y < rect.top
-            || state.point.y >= rect.bottom
-        {
-            return 1;
-        }
         let width = rect.right.saturating_sub(rect.left);
         let height = rect.bottom.saturating_sub(rect.top);
         if width < 32 || height < 32 || !GetWindow(hwnd, GW_OWNER).is_null() {
             return 1;
         }
-        state.target = Some(WindowTarget {
+        state.windows.push(WindowTarget {
             window_id: (hwnd as usize).to_string(),
             title: title(hwnd),
             region: CaptureRegion {
@@ -677,27 +1061,28 @@ fn window_target_at_cursor_native() -> Option<WindowTarget> {
                 height: height as u32,
             },
         });
-        0
+        1
     }
 
     unsafe {
-        let mut point = POINT { x: 0, y: 0 };
-        if GetCursorPos(&mut point) == 0 {
-            return None;
-        }
-        let mut state = SearchState {
-            point,
+        let mut state = CollectState {
             process_id: std::process::id(),
-            target: None,
+            windows: Vec::new(),
         };
-        let _ = EnumWindows(Some(visit), (&mut state as *mut SearchState) as isize);
-        state.target
+        let _ = EnumWindows(Some(visit), (&mut state as *mut CollectState) as isize);
+        state.windows
     }
 }
 
 #[cfg(not(target_os = "windows"))]
+fn snapshot_visible_windows_native() -> Vec<WindowTarget> {
+    Vec::new()
+}
+
 fn window_target_at_cursor_native() -> Option<WindowTarget> {
-    None
+    let (x, y) = cursor_position_native()?;
+    let windows = snapshot_visible_windows_native();
+    window_target_at_point_from_snapshot(&windows, x, y)
 }
 
 fn copy_image_to_clipboard(width: u32, height: u32, bytes: Vec<u8>) -> Result<(), String> {
@@ -1258,7 +1643,7 @@ fn overlay_stack_count_from_store(store: &ShotStore) -> u32 {
         .ok()
         .map(|entries| entries.len() as u32)
         .unwrap_or(1)
-        .clamp(1, 5)
+        .max(1)
 }
 
 fn record_captured_entry_in_store(
@@ -1279,7 +1664,7 @@ fn record_captured_entry_in_store(
     entries.insert(0, entry);
     let pruned = prune_entries_to_limit(&mut entries, limit);
     let snapshot = entries.clone();
-    let overlay_count = (snapshot.len() as u32).clamp(1, 5);
+    let overlay_count = (snapshot.len() as u32).max(1);
     Ok((snapshot, pruned, overlay_count))
 }
 
@@ -1287,10 +1672,20 @@ fn record_captured_entry_in_store(
 fn capture_shot(
     app: AppHandle,
     store: State<'_, ShotStore>,
+    frozen_state: State<'_, FrozenCaptureState>,
     access: State<'_, auth::AccessGate>,
     request: CaptureRequest,
 ) -> Result<CaptureResult, String> {
     access.require_access()?;
+    let requested_session_id = request.session_id.as_deref();
+    let frozen_windows = requested_session_id.and_then(|req_id| {
+        frozen_state.0.lock().ok().and_then(|slot| {
+            slot.as_ref()
+                .filter(|session| session.session_id == req_id)
+                .map(|session| session.windows.clone())
+        })
+    });
+
     let all_displays = displays()?;
     let requested_display = request
         .display_id
@@ -1299,8 +1694,24 @@ fn capture_shot(
         .cloned();
     let mut window_title = None;
     let region = if request.mode == "window" {
-        let target = window_target_at_cursor_native()
-            .ok_or_else(|| "No visible application window is under the cursor.".to_string())?;
+        let target = if let Some(windows) = frozen_windows.as_ref() {
+            if let Some(window_id) = request.window_id.as_deref() {
+                windows
+                    .iter()
+                    .find(|candidate| candidate.window_id == window_id)
+                    .cloned()
+                    .or_else(|| {
+                        cursor_position_native()
+                            .and_then(|(x, y)| window_target_at_point_from_snapshot(windows, x, y))
+                    })
+            } else {
+                cursor_position_native()
+                    .and_then(|(x, y)| window_target_at_point_from_snapshot(windows, x, y))
+            }
+        } else {
+            window_target_at_cursor_native()
+        }
+        .ok_or_else(|| "No visible application window is under the cursor.".to_string())?;
         if request
             .window_id
             .as_deref()
@@ -1366,14 +1777,31 @@ fn capture_shot(
     }
     let captured_region = region.clone();
 
+    let frozen_session = requested_session_id.and_then(|req_id| {
+        frozen_state.0.lock().ok().and_then(|mut slot| {
+            if slot
+                .as_ref()
+                .is_some_and(|session| session.session_id == req_id)
+            {
+                slot.take()
+            } else {
+                None
+            }
+        })
+    });
+
     let _include_cursor = request.include_cursor.unwrap_or(false);
     hide_capture_overlay_window(&app);
-    flush_capture_compositor();
-    thread::sleep(Duration::from_millis(
-        request.capture_delay_ms.unwrap_or(0).min(10_000),
-    ));
 
-    let image_result = capture_virtual_region(&captured_region);
+    let image_result = if let Some(frozen) = frozen_session {
+        crop_from_virtual_image(&frozen.image, &frozen.bounds, &captured_region)
+    } else {
+        flush_capture_compositor();
+        thread::sleep(Duration::from_millis(
+            request.capture_delay_ms.unwrap_or(0).min(10_000),
+        ));
+        capture_virtual_region(&captured_region)
+    };
     let image = match image_result {
         Ok(image) => {
             restore_internal_windows_after_capture_inner(&app, false);
@@ -1448,7 +1876,11 @@ fn capture_shot(
     {
         "open-editor" => open_editor_window(app.clone(), entry.id.clone(), None),
         "save-silently" => {}
-        _ => show_overlay(app.clone(), request.overlay_corner.clone()),
+        _ => show_overlay(
+            app.clone(),
+            request.overlay_corner.clone(),
+            request.overlay_display_id.clone(),
+        ),
     }
     Ok(CaptureResult {
         entry,
@@ -1677,8 +2109,29 @@ fn path_exists(path: String) -> bool {
 }
 
 #[tauri::command]
-fn window_target_at_cursor() -> Option<WindowTarget> {
+fn window_target_at_cursor(frozen_state: State<'_, FrozenCaptureState>) -> Option<WindowTarget> {
+    if let Ok(guard) = frozen_state.0.lock() {
+        if let Some(frozen) = guard.as_ref() {
+            let (x, y) = cursor_position_native()?;
+            return window_target_at_point_from_snapshot(&frozen.windows, x, y);
+        }
+    }
     window_target_at_cursor_native()
+}
+
+#[tauri::command]
+fn get_frozen_capture_frame(
+    state: State<'_, FrozenCaptureState>,
+    session_id: Option<String>,
+) -> Option<String> {
+    let guard = state.0.lock().ok()?;
+    let frozen = guard.as_ref()?;
+    if let Some(requested_id) = session_id.as_deref() {
+        if frozen.session_id != requested_id {
+            return None;
+        }
+    }
+    Some(frozen.preview_data_url.clone())
 }
 
 #[tauri::command]
@@ -1753,7 +2206,7 @@ fn register_overlay_shortcut(app: &AppHandle, shortcut: &str) -> Result<Shortcut
     app.global_shortcut()
         .on_shortcut(parsed, |app, _shortcut, event| {
             if event.state() == ShortcutState::Pressed {
-                toggle_overlay(app.clone(), None);
+                toggle_overlay(app.clone(), None, None);
             }
         })
         .map_err(|error| format!("Shortcut is unavailable: {error}"))?;
@@ -1860,6 +2313,7 @@ fn save_overlay_shortcut(
     Ok(shortcut)
 }
 
+#[allow(dead_code)]
 fn overlay_position(
     corner: &str,
     monitor_position: &PhysicalPosition<i32>,
@@ -1911,82 +2365,216 @@ fn overlay_expanded_height(item_count: u32, max_height: u32) -> u32 {
     desired_height.min(max_height)
 }
 
-fn position_overlay_window(app: &AppHandle, corner: &str, target_size: Option<PhysicalSize<u32>>) {
-    let Some(window) = app.get_webview_window("overlay") else {
-        return;
-    };
-    let monitor = window
-        .current_monitor()
-        .ok()
-        .flatten()
-        .or_else(|| app.primary_monitor().ok().flatten());
-    if let Some(monitor) = monitor {
-        let size = target_size.or_else(|| window.outer_size().ok());
-        if let Some(size) = size {
-            let position = overlay_position(corner, monitor.position(), monitor.size(), &size);
-            let _ = window.set_position(Position::Physical(position));
-        }
-    }
+fn overlay_visible_capacity(max_height: u32) -> u32 {
+    ((max_height.saturating_sub(OVERLAY_CONTENT_PADDING) + OVERLAY_CARD_GAP)
+        / (OVERLAY_CARD_HEIGHT + OVERLAY_CARD_GAP))
+        .max(1)
 }
 
-fn position_overlay_edge_window(
-    app: &AppHandle,
+fn overlay_position_in_work_area(
     corner: &str,
-    target_size: Option<PhysicalSize<u32>>,
-) {
-    let Some(window) = app.get_webview_window("overlay") else {
-        return;
-    };
-    let monitor = window
-        .current_monitor()
-        .ok()
-        .flatten()
-        .or_else(|| app.primary_monitor().ok().flatten());
-    if let Some(monitor) = monitor {
-        let size = target_size.or_else(|| window.outer_size().ok());
-        if let Some(size) = size {
-            let monitor_position = monitor.position();
-            let monitor_size = monitor.size();
-            let right = monitor_position.x + monitor_size.width.saturating_sub(size.width) as i32;
-            let bottom = monitor_position.y
-                + monitor_size
-                    .height
-                    .saturating_sub(size.height.saturating_add(72)) as i32;
-            let position = match corner {
-                "bottom-right" => PhysicalPosition {
-                    x: right,
-                    y: bottom,
-                },
-                "top-left" => PhysicalPosition {
-                    x: monitor_position.x,
-                    y: monitor_position.y + 24,
-                },
-                "top-right" => PhysicalPosition {
-                    x: right,
-                    y: monitor_position.y + 24,
-                },
-                _ => PhysicalPosition {
-                    x: monitor_position.x,
-                    y: bottom,
-                },
-            };
-            let _ = window.set_position(Position::Physical(position));
-        }
+    work_area_position: &PhysicalPosition<i32>,
+    work_area_size: &PhysicalSize<u32>,
+    window_size: &PhysicalSize<u32>,
+    scale_factor: f64,
+) -> PhysicalPosition<i32> {
+    let scale = scale_factor.max(0.1);
+    let margin = (24.0 * scale).round() as i32;
+    let bottom_margin = (24.0 * scale).round() as i32;
+    let right = work_area_position.x
+        + work_area_size
+            .width
+            .saturating_sub(window_size.width + margin as u32) as i32;
+    let left = work_area_position.x + margin;
+    let top = work_area_position.y + margin;
+    let bottom = work_area_position.y
+        + work_area_size
+            .height
+            .saturating_sub(window_size.height + bottom_margin as u32) as i32;
+    match corner {
+        "bottom-right" => PhysicalPosition {
+            x: right,
+            y: bottom,
+        },
+        "top-left" => PhysicalPosition { x: left, y: top },
+        "top-right" => PhysicalPosition { x: right, y: top },
+        _ => PhysicalPosition { x: left, y: bottom },
     }
 }
 
-fn overlay_max_height(app: &AppHandle) -> u32 {
-    let window = app.get_webview_window("overlay");
-    let monitor = window
-        .as_ref()
-        .and_then(|w| w.current_monitor().ok().flatten())
-        .or_else(|| app.primary_monitor().ok().flatten());
+fn overlay_edge_position_in_work_area(
+    corner: &str,
+    work_area_position: &PhysicalPosition<i32>,
+    work_area_size: &PhysicalSize<u32>,
+    window_size: &PhysicalSize<u32>,
+    scale_factor: f64,
+) -> PhysicalPosition<i32> {
+    let scale = scale_factor.max(0.1);
+    let v_margin = (24.0 * scale).round() as i32;
+    let right =
+        work_area_position.x + work_area_size.width.saturating_sub(window_size.width) as i32;
+    let bottom = work_area_position.y
+        + work_area_size
+            .height
+            .saturating_sub(window_size.height.saturating_add(v_margin as u32)) as i32;
+    match corner {
+        "bottom-right" => PhysicalPosition {
+            x: right,
+            y: bottom,
+        },
+        "top-left" => PhysicalPosition {
+            x: work_area_position.x,
+            y: work_area_position.y + v_margin,
+        },
+        "top-right" => PhysicalPosition {
+            x: right,
+            y: work_area_position.y + v_margin,
+        },
+        _ => PhysicalPosition {
+            x: work_area_position.x,
+            y: bottom,
+        },
+    }
+}
+
+fn resolve_overlay_monitor(
+    app: &AppHandle,
+    requested_display_id: Option<&str>,
+) -> Option<(tauri::Monitor, String)> {
+    let effective_id = requested_display_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            settings_path(app)
+                .ok()
+                .map(|path| overlay_display_id_from_settings_file(&path))
+                .unwrap_or_else(|| "primary".to_string())
+        });
+
+    if effective_id != "primary" {
+        if let (Ok(display_list), Ok(monitors)) = (displays(), app.available_monitors()) {
+            if let Some(target_display) = display_list.iter().find(|d| d.id == effective_id) {
+                if let Some(matched) = monitors.iter().find(|m| {
+                    let pos = m.position();
+                    let size = m.size();
+                    pos.x == target_display.x
+                        && pos.y == target_display.y
+                        && size.width == target_display.width
+                        && size.height == target_display.height
+                }) {
+                    return Some((matched.clone(), effective_id));
+                }
+                let center_x = target_display.x + target_display.width as i32 / 2;
+                let center_y = target_display.y + target_display.height as i32 / 2;
+                if let Some(matched) = monitors.into_iter().find(|m| {
+                    let pos = m.position();
+                    let size = m.size();
+                    center_x >= pos.x
+                        && center_x < pos.x + size.width as i32
+                        && center_y >= pos.y
+                        && center_y < pos.y + size.height as i32
+                }) {
+                    return Some((matched, effective_id));
+                }
+            }
+        }
+    }
+
+    let primary = app.primary_monitor().ok().flatten().or_else(|| {
+        app.available_monitors()
+            .ok()
+            .and_then(|mut list| list.drain(..).next())
+    })?;
+    Some((primary, "primary".to_string()))
+}
+
+fn overlay_max_height_for_monitor(monitor: Option<&tauri::Monitor>) -> u32 {
     if let Some(monitor) = monitor {
         let scale = monitor.scale_factor().max(0.1);
-        let logical_h = (monitor.size().height as f64 / scale).round() as u32;
-        logical_h.saturating_sub(96).max(180)
+        let logical_h = (monitor.work_area().size.height as f64 / scale).round() as u32;
+        logical_h.saturating_sub(48).max(180)
     } else {
         720
+    }
+}
+
+fn apply_overlay_window_geometry(
+    window: &tauri::WebviewWindow,
+    pos: PhysicalPosition<i32>,
+    size: PhysicalSize<u32>,
+    show_window: bool,
+) {
+    set_window_capture_exclusion(window, false);
+    #[cfg(target_os = "windows")]
+    if let Ok(hwnd) = window.hwnd() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+        };
+        let flags = if show_window {
+            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED
+        } else {
+            SWP_NOACTIVATE | SWP_FRAMECHANGED
+        };
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd.0 as _,
+                HWND_TOPMOST,
+                pos.x,
+                pos.y,
+                size.width as i32,
+                size.height as i32,
+                flags,
+            );
+            let _ = SetWindowPos(
+                hwnd.0 as _,
+                HWND_TOPMOST,
+                pos.x,
+                pos.y,
+                size.width as i32,
+                size.height as i32,
+                flags,
+            );
+        }
+        return;
+    }
+    let _ = window.set_position(Position::Physical(pos));
+    let _ = window.set_size(Size::Physical(size));
+    let _ = window.set_always_on_top(true);
+    if show_window {
+        let _ = window.show();
+    }
+}
+
+fn resolve_overlay_corner(app: &AppHandle, requested_corner: Option<&str>) -> String {
+    requested_corner
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            settings_path(app)
+                .ok()
+                .map(|path| overlay_corner_from_settings_file(&path))
+                .unwrap_or_else(|| "bottom-left".to_string())
+        })
+}
+
+#[tauri::command]
+fn get_overlay_metrics(
+    app: AppHandle,
+    overlay_display_id: Option<String>,
+) -> OverlayPresentationResult {
+    let resolved = resolve_overlay_monitor(&app, overlay_display_id.as_deref());
+    let (monitor_ref, display_id) = match resolved.as_ref() {
+        Some((monitor, id)) => (Some(monitor), id.clone()),
+        None => (None, "primary".to_string()),
+    };
+    let max_height = overlay_max_height_for_monitor(monitor_ref);
+    let visible_capacity = overlay_visible_capacity(max_height);
+    OverlayPresentationResult {
+        visible_capacity,
+        max_height,
+        display_id,
     }
 }
 
@@ -1996,72 +2584,212 @@ fn set_overlay_presentation(
     item_count: u32,
     state: String,
     overlay_corner: Option<String>,
-) {
+    overlay_display_id: Option<String>,
+) -> OverlayPresentationResult {
+    let resolved = resolve_overlay_monitor(&app, overlay_display_id.as_deref());
+    let (monitor_ref, display_id) = match resolved.as_ref() {
+        Some((monitor, id)) => (Some(monitor), id.clone()),
+        None => (None, "primary".to_string()),
+    };
+    let max_height = overlay_max_height_for_monitor(monitor_ref);
+    let visible_capacity = overlay_visible_capacity(max_height);
+    let result = OverlayPresentationResult {
+        visible_capacity,
+        max_height,
+        display_id,
+    };
+
     let Some(window) = app.get_webview_window("overlay") else {
-        return;
+        return result;
     };
     if state == "hidden" || item_count == 0 {
         let _ = window.hide();
-        return;
+        return result;
     }
 
-    let max_h = overlay_max_height(&app);
+    let corner = resolve_overlay_corner(&app, overlay_corner.as_deref());
+    let effective_count = item_count.clamp(1, visible_capacity);
     let (width, height) = if state == "collapsed" {
         (36.0, 72.0)
     } else {
         (
             OVERLAY_WINDOW_WIDTH,
-            f64::from(overlay_expanded_height(item_count.clamp(1, 5), max_h)),
+            f64::from(overlay_expanded_height(effective_count, max_height)),
         )
     };
-    let target_size = overlay_target_size(width, height, window.scale_factor().unwrap_or(1.0));
-    let _ = window.set_size(Size::Logical(LogicalSize::new(width, height)));
-    if state == "collapsed" {
-        position_overlay_edge_window(
-            &app,
-            overlay_corner.as_deref().unwrap_or("bottom-left"),
-            Some(target_size),
-        );
+    let scale_factor = monitor_ref
+        .map(|monitor| monitor.scale_factor())
+        .unwrap_or_else(|| window.scale_factor().unwrap_or(1.0));
+    let target_size = overlay_target_size(width, height, scale_factor);
+
+    if let Some(monitor) = monitor_ref {
+        let work_area = monitor.work_area();
+        let position = if state == "collapsed" {
+            overlay_edge_position_in_work_area(
+                &corner,
+                &work_area.position,
+                &work_area.size,
+                &target_size,
+                scale_factor,
+            )
+        } else {
+            overlay_position_in_work_area(
+                &corner,
+                &work_area.position,
+                &work_area.size,
+                &target_size,
+                scale_factor,
+            )
+        };
+        apply_overlay_window_geometry(&window, position, target_size, true);
     } else {
-        position_overlay_window(
-            &app,
-            overlay_corner.as_deref().unwrap_or("bottom-left"),
-            Some(target_size),
-        );
+        let _ = window.set_size(Size::Logical(LogicalSize::new(width, height)));
+        let _ = window.set_always_on_top(true);
+        let _ = window.show();
     }
-    let _ = window.set_always_on_top(true);
-    let _ = window.show();
+    result
 }
 
 #[tauri::command]
-fn set_overlay_stack_size(app: AppHandle, item_count: u32, overlay_corner: Option<String>) {
-    set_overlay_presentation(app, item_count, "expanded".to_string(), overlay_corner);
+fn set_overlay_stack_size(
+    app: AppHandle,
+    item_count: u32,
+    overlay_corner: Option<String>,
+    overlay_display_id: Option<String>,
+) -> OverlayPresentationResult {
+    set_overlay_presentation(
+        app,
+        item_count,
+        "expanded".to_string(),
+        overlay_corner,
+        overlay_display_id,
+    )
 }
 
 #[tauri::command]
-fn show_overlay(app: AppHandle, overlay_corner: Option<String>) {
-    configure_capture_exclusion(&app);
+fn reposition_overlay(
+    app: AppHandle,
+    overlay_corner: Option<String>,
+    overlay_display_id: Option<String>,
+) -> OverlayPresentationResult {
+    let resolved = resolve_overlay_monitor(&app, overlay_display_id.as_deref());
+    let (monitor_ref, display_id) = match resolved.as_ref() {
+        Some((monitor, id)) => (Some(monitor), id.clone()),
+        None => (None, "primary".to_string()),
+    };
+    let max_height = overlay_max_height_for_monitor(monitor_ref);
+    let visible_capacity = overlay_visible_capacity(max_height);
+    let result = OverlayPresentationResult {
+        visible_capacity,
+        max_height,
+        display_id,
+    };
+
     if let Some(window) = app.get_webview_window("overlay") {
-        let corner = overlay_corner.as_deref().unwrap_or("bottom-left");
+        let is_visible = window.is_visible().unwrap_or(false);
+        let corner = resolve_overlay_corner(&app, overlay_corner.as_deref());
+        let scale_factor = monitor_ref
+            .map(|monitor| monitor.scale_factor())
+            .unwrap_or_else(|| window.scale_factor().unwrap_or(1.0));
         let count = app
             .try_state::<ShotStore>()
             .map(|store| overlay_stack_count_from_store(&store))
-            .unwrap_or(1);
-        let max_h = overlay_max_height(&app);
-        let target_height = f64::from(overlay_expanded_height(count, max_h));
-        let target_size = overlay_target_size(
-            OVERLAY_WINDOW_WIDTH,
-            target_height,
-            window.scale_factor().unwrap_or(1.0),
-        );
-        let _ = window.set_size(Size::Logical(LogicalSize::new(
-            OVERLAY_WINDOW_WIDTH,
-            target_height,
-        )));
-        position_overlay_window(&app, corner, Some(target_size));
-        let _ = window.set_always_on_top(true);
+            .unwrap_or(1)
+            .clamp(1, visible_capacity);
+        let current_scale = window.scale_factor().unwrap_or(1.0).max(0.1);
+        let is_collapsed = window
+            .outer_size()
+            .ok()
+            .filter(|s| s.width > 0 && s.height > 0)
+            .map(|s| (s.width as f64 / current_scale) < 80.0)
+            .unwrap_or(false);
+        let target_height = f64::from(overlay_expanded_height(count, max_height));
+        let size = if is_collapsed {
+            overlay_target_size(36.0, 72.0, scale_factor)
+        } else {
+            overlay_target_size(OVERLAY_WINDOW_WIDTH, target_height, scale_factor)
+        };
+
+        if let Some(monitor) = monitor_ref {
+            let work_area = monitor.work_area();
+            let pos = if is_collapsed {
+                overlay_edge_position_in_work_area(
+                    &corner,
+                    &work_area.position,
+                    &work_area.size,
+                    &size,
+                    scale_factor,
+                )
+            } else {
+                overlay_position_in_work_area(
+                    &corner,
+                    &work_area.position,
+                    &work_area.size,
+                    &size,
+                    scale_factor,
+                )
+            };
+            apply_overlay_window_geometry(&window, pos, size, is_visible);
+        }
+    }
+
+    let _ = app.emit("overlay-metrics-changed", &result);
+    result
+}
+
+#[tauri::command]
+fn show_overlay(
+    app: AppHandle,
+    overlay_corner: Option<String>,
+    overlay_display_id: Option<String>,
+) {
+    let resolved = resolve_overlay_monitor(&app, overlay_display_id.as_deref());
+    let (monitor_ref, display_id) = match resolved.as_ref() {
+        Some((monitor, id)) => (Some(monitor), id.clone()),
+        None => (None, "primary".to_string()),
+    };
+    let max_height = overlay_max_height_for_monitor(monitor_ref);
+    let visible_capacity = overlay_visible_capacity(max_height);
+    let metrics = OverlayPresentationResult {
+        visible_capacity,
+        max_height,
+        display_id,
+    };
+
+    if let Some(window) = app.get_webview_window("overlay") {
+        let corner = resolve_overlay_corner(&app, overlay_corner.as_deref());
+        let count = app
+            .try_state::<ShotStore>()
+            .map(|store| overlay_stack_count_from_store(&store))
+            .unwrap_or(1)
+            .clamp(1, visible_capacity);
+        let target_height = f64::from(overlay_expanded_height(count, max_height));
+        let scale_factor = monitor_ref
+            .map(|monitor| monitor.scale_factor())
+            .unwrap_or_else(|| window.scale_factor().unwrap_or(1.0));
+        let target_size = overlay_target_size(OVERLAY_WINDOW_WIDTH, target_height, scale_factor);
+
+        if let Some(monitor) = monitor_ref {
+            let work_area = monitor.work_area();
+            let pos = overlay_position_in_work_area(
+                &corner,
+                &work_area.position,
+                &work_area.size,
+                &target_size,
+                scale_factor,
+            );
+            apply_overlay_window_geometry(&window, pos, target_size, true);
+        } else {
+            set_window_capture_exclusion(&window, false);
+            let _ = window.set_size(Size::Logical(LogicalSize::new(
+                OVERLAY_WINDOW_WIDTH,
+                target_height,
+            )));
+            let _ = window.set_always_on_top(true);
+            let _ = window.show();
+        }
+        let _ = app.emit("overlay-metrics-changed", &metrics);
         let _ = app.emit("result-overlay-opened", ());
-        let _ = window.show();
     }
 }
 
@@ -2073,17 +2801,47 @@ fn hide_overlay(app: AppHandle) {
 }
 
 #[tauri::command]
-fn toggle_overlay(app: AppHandle, overlay_corner: Option<String>) {
-    configure_capture_exclusion(&app);
+fn toggle_overlay(
+    app: AppHandle,
+    overlay_corner: Option<String>,
+    overlay_display_id: Option<String>,
+) {
     if let Some(window) = app.get_webview_window("overlay") {
+        set_window_capture_exclusion(&window, false);
         if !window.is_visible().unwrap_or(false) {
-            position_overlay_window(
-                &app,
-                overlay_corner.as_deref().unwrap_or("bottom-left"),
-                None,
-            );
-            let _ = window.set_always_on_top(true);
-            let _ = window.show();
+            let resolved = resolve_overlay_monitor(&app, overlay_display_id.as_deref());
+            let (monitor_ref, _) = match resolved.as_ref() {
+                Some((monitor, id)) => (Some(monitor), id.as_str()),
+                None => (None, "primary"),
+            };
+            let max_height = overlay_max_height_for_monitor(monitor_ref);
+            let visible_capacity = overlay_visible_capacity(max_height);
+            let count = app
+                .try_state::<ShotStore>()
+                .map(|store| overlay_stack_count_from_store(&store))
+                .unwrap_or(1)
+                .clamp(1, visible_capacity);
+            let corner = resolve_overlay_corner(&app, overlay_corner.as_deref());
+            let target_height = f64::from(overlay_expanded_height(count, max_height));
+            let scale_factor = monitor_ref
+                .map(|monitor| monitor.scale_factor())
+                .unwrap_or_else(|| window.scale_factor().unwrap_or(1.0));
+            let target_size =
+                overlay_target_size(OVERLAY_WINDOW_WIDTH, target_height, scale_factor);
+            if let Some(monitor) = monitor_ref {
+                let work_area = monitor.work_area();
+                let pos = overlay_position_in_work_area(
+                    &corner,
+                    &work_area.position,
+                    &work_area.size,
+                    &target_size,
+                    scale_factor,
+                );
+                apply_overlay_window_geometry(&window, pos, target_size, true);
+            } else {
+                let _ = window.set_always_on_top(true);
+                let _ = window.show();
+            }
         }
         let _ = app.emit("result-overlay-toggle-requested", ());
     }
@@ -2109,7 +2867,24 @@ fn report_capture_unavailable(app: &AppHandle, code: &str) {
     );
 }
 
-fn try_show_capture_overlay(app: &AppHandle) -> Result<(), String> {
+fn try_show_capture_overlay(app: &AppHandle, apply_delay: bool) -> Result<(), String> {
+    let saved_settings = settings_path(app).ok();
+    let freeze_enabled = saved_settings
+        .as_deref()
+        .map(freeze_screen_from_settings_file)
+        .unwrap_or(true);
+    let delay_ms = if apply_delay {
+        saved_settings
+            .as_deref()
+            .map(capture_delay_ms_from_settings_file)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    if delay_ms > 0 {
+        thread::sleep(Duration::from_millis(delay_ms));
+    }
+
     let display_list = displays()?;
     let (x, y, width, height) = virtual_display_bounds(&display_list)
         .ok_or_else(|| "No capturable display is available.".to_string())?;
@@ -2117,27 +2892,93 @@ fn try_show_capture_overlay(app: &AppHandle) -> Result<(), String> {
         .get_webview_window("capture")
         .ok_or_else(|| "Capture overlay window is unavailable.".to_string())?;
 
-    configure_capture_exclusion(app);
-    window
-        .set_position(Position::Physical(PhysicalPosition { x, y }))
-        .map_err(|error| error.to_string())?;
-    window
-        .set_size(Size::Physical(PhysicalSize { width, height }))
-        .map_err(|error| error.to_string())?;
-    window
-        .set_always_on_top(true)
-        .map_err(|error| error.to_string())?;
+    let _hidden_count = hide_internal_windows_for_capture(app);
 
-    hide_internal_windows_for_capture(app);
+    let session_id = if freeze_enabled {
+        let windows = snapshot_visible_windows_native();
+        let frozen_image = match capture_virtual_bounds_image(x, y, width, height) {
+            Ok(img) => img,
+            Err(error) => {
+                restore_internal_windows_after_capture(app);
+                return Err(error);
+            }
+        };
+        let preview_data_url = match encode_frozen_preview_data_url(&frozen_image) {
+            Ok(url) => url,
+            Err(error) => {
+                restore_internal_windows_after_capture(app);
+                return Err(error);
+            }
+        };
+        let id = now_id();
+        let bounds = VirtualDisplayBounds {
+            x,
+            y,
+            width,
+            height,
+        };
+        if let Some(state) = app.try_state::<FrozenCaptureState>() {
+            if let Ok(mut guard) = state.0.lock() {
+                *guard = Some(FrozenCaptureSession {
+                    session_id: id.clone(),
+                    image: frozen_image,
+                    bounds,
+                    windows,
+                    preview_data_url,
+                });
+            }
+        }
+        Some(id)
+    } else {
+        if let Some(state) = app.try_state::<FrozenCaptureState>() {
+            if let Ok(mut guard) = state.0.lock() {
+                *guard = None;
+            }
+        }
+        None
+    };
+
+    set_window_capture_exclusion(&window, false);
+
+    let _ = window.set_position(Position::Physical(PhysicalPosition { x, y }));
+    let _ = window.set_size(Size::Physical(PhysicalSize { width, height }));
+    let _ = window.set_always_on_top(true);
+
     if let Err(error) = window.show() {
+        clear_frozen_capture_state(app);
         restore_internal_windows_after_capture(app);
         return Err(error.to_string());
     }
-    if let Err(error) = window.set_focus() {
-        let _ = window.hide();
-        restore_internal_windows_after_capture(app);
-        return Err(error.to_string());
+
+    #[cfg(target_os = "windows")]
+    if let Ok(hwnd) = window.hwnd() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SetForegroundWindow, SetWindowPos, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_SHOWWINDOW,
+        };
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd.0 as _,
+                HWND_TOPMOST,
+                x,
+                y,
+                width as i32,
+                height as i32,
+                SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+            );
+            let _ = SetWindowPos(
+                hwnd.0 as _,
+                HWND_TOPMOST,
+                x,
+                y,
+                width as i32,
+                height as i32,
+                SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+            );
+            let _ = SetForegroundWindow(hwnd.0 as _);
+        }
     }
+
+    let _ = window.set_focus();
     let _ = app.emit(
         "capture-overlay-opened",
         CaptureOverlayOpenedPayload {
@@ -2148,22 +2989,82 @@ fn try_show_capture_overlay(app: &AppHandle) -> Result<(), String> {
                 width,
                 height,
             },
+            frozen: freeze_enabled,
+            session_id,
         },
     );
     Ok(())
 }
 
+fn clear_frozen_capture_state(app: &AppHandle) {
+    if let Some(state) = app.try_state::<FrozenCaptureState>() {
+        if let Ok(mut guard) = state.0.lock() {
+            *guard = None;
+        }
+    }
+}
+
+fn launch_capture_overlay(app: AppHandle, delay_ms: u64, apply_delay: bool, hide_first: bool) {
+    if CAPTURE_OVERLAY_OPENING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+
+    if hide_first {
+        hide_capture_overlay_window(&app);
+    }
+
+    if delay_ms > 0 {
+        thread::spawn(move || {
+            let _guard = CaptureOverlayOpeningGuard;
+            if !apply_delay {
+                thread::sleep(Duration::from_millis(delay_ms));
+            }
+            if let Err(error) = try_show_capture_overlay(&app, apply_delay) {
+                let code = if error.contains("No capturable display") {
+                    "no-display"
+                } else {
+                    "overlay-unavailable"
+                };
+                eprintln!("AtrisShot capture overlay could not be shown: {error}");
+                report_capture_unavailable(&app, code);
+            }
+        });
+    } else {
+        let _guard = CaptureOverlayOpeningGuard;
+        if let Err(error) = try_show_capture_overlay(&app, false) {
+            let code = if error.contains("No capturable display") {
+                "no-display"
+            } else {
+                "overlay-unavailable"
+            };
+            eprintln!("AtrisShot capture overlay could not be shown: {error}");
+            report_capture_unavailable(&app, code);
+        }
+    }
+}
+
 #[tauri::command]
 fn show_capture_overlay(app: AppHandle) {
-    if let Err(error) = try_show_capture_overlay(&app) {
-        let code = if error.contains("No capturable display") {
-            "no-display"
-        } else {
-            "overlay-unavailable"
-        };
-        eprintln!("AtrisShot capture overlay could not be shown: {error}");
-        report_capture_unavailable(&app, code);
-    }
+    let delay_ms = settings_path(&app)
+        .ok()
+        .as_deref()
+        .map(capture_delay_ms_from_settings_file)
+        .unwrap_or(0);
+    launch_capture_overlay(app, delay_ms, delay_ms > 0, false);
+}
+
+#[tauri::command]
+fn refresh_capture_overlay(app: AppHandle) {
+    let wait_ms = settings_path(&app)
+        .ok()
+        .as_deref()
+        .map(capture_delay_ms_from_settings_file)
+        .unwrap_or(0)
+        .max(120);
+    launch_capture_overlay(app, wait_ms, false, true);
 }
 
 #[tauri::command]
@@ -2176,6 +3077,7 @@ fn hide_capture_overlay_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("capture") {
         let _ = window.hide();
     }
+    clear_frozen_capture_state(app);
 }
 
 #[tauri::command]
@@ -2331,10 +3233,11 @@ pub fn run() {
         .plugin(tauri_plugin_store::Builder::default().build())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(ShotStore::default())
+        .manage(FrozenCaptureState::default())
         .manage(RegisteredShortcuts::default())
         .manage(auth::AccessGate::default())
         .setup(|app| {
-            configure_capture_exclusion(app.handle());
+            clear_capture_exclusion(app.handle());
             if let (Some(window), Some(icon)) =
                 (app.get_webview_window("main"), app.default_window_icon())
             {
@@ -2384,7 +3287,7 @@ pub fn run() {
                         "capture" => {
                             show_capture_overlay(app.clone());
                         }
-                        "overlay" => toggle_overlay(app.clone(), None),
+                        "overlay" => toggle_overlay(app.clone(), None, None),
                         "quit" => app.exit(0),
                         _ => {}
                     })
@@ -2437,9 +3340,13 @@ pub fn run() {
             show_overlay,
             set_overlay_stack_size,
             set_overlay_presentation,
+            reposition_overlay,
+            get_overlay_metrics,
             hide_overlay,
             toggle_overlay,
             show_capture_overlay,
+            refresh_capture_overlay,
+            get_frozen_capture_frame,
             hide_capture_overlay,
             open_main_window,
             open_editor_window,
@@ -3056,7 +3963,7 @@ mod tests {
     }
 
     #[test]
-    fn capture_record_preserves_disk_history_and_clamps_overlay_count() {
+    fn capture_record_preserves_disk_history_and_tracks_uncapped_overlay_count() {
         let store = ShotStore::default();
         let initial = (1..=6)
             .map(|idx| sample_history_entry(&format!("disk-{idx}")))
@@ -3064,15 +3971,81 @@ mod tests {
         let (snapshot, pruned, recorded_count) = record_captured_entry_in_store(
             &store,
             sample_history_entry("new-shot"),
-            5,
+            6,
             Some(initial),
         )
         .expect("record with disk history");
-        assert_eq!(snapshot.len(), 5);
+        assert_eq!(snapshot.len(), 6);
         assert_eq!(snapshot[0].id, "new-shot");
-        assert_eq!(pruned.len(), 2);
-        assert_eq!(recorded_count, 5);
-        assert_eq!(overlay_stack_count_from_store(&store), 5);
+        assert_eq!(pruned.len(), 1);
+        assert_eq!(recorded_count, 6);
+        assert_eq!(overlay_stack_count_from_store(&store), 6);
+    }
+
+    #[test]
+    fn overlay_visible_capacity_scales_with_monitor_height() {
+        assert_eq!(overlay_visible_capacity(180), 1);
+        assert_eq!(overlay_visible_capacity(400), 2);
+        assert_eq!(overlay_visible_capacity(1032), 5);
+        assert_eq!(overlay_visible_capacity(1392), 7);
+        assert_eq!(overlay_visible_capacity(2112), 11);
+    }
+
+    #[test]
+    fn crop_from_virtual_image_handles_negative_virtual_coordinates() {
+        let mut image = RgbaImage::from_pixel(300, 200, Rgba([10, 20, 30, 255]));
+        image.put_pixel(150, 75, Rgba([200, 100, 50, 255]));
+        let bounds = VirtualDisplayBounds {
+            x: -100,
+            y: -50,
+            width: 300,
+            height: 200,
+        };
+        let region = CaptureRegion {
+            display_id: "virtual".to_string(),
+            x: 40,
+            y: 20,
+            width: 20,
+            height: 20,
+        };
+        let cropped = crop_from_virtual_image(&image, &bounds, &region)
+            .expect("crop from virtual desktop image");
+        assert_eq!(cropped.width(), 20);
+        assert_eq!(cropped.height(), 20);
+        assert_eq!(*cropped.get_pixel(10, 5), Rgba([200, 100, 50, 255]));
+
+        let outside = CaptureRegion {
+            display_id: "outside".to_string(),
+            x: 500,
+            y: 500,
+            width: 10,
+            height: 10,
+        };
+        assert!(crop_from_virtual_image(&image, &bounds, &outside).is_err());
+    }
+
+    #[test]
+    fn capture_and_overlay_settings_json_parsers_apply_defaults_and_clamps() {
+        assert_eq!(overlay_display_id_from_settings_json("{}"), "primary");
+        assert_eq!(overlay_corner_from_settings_json("{}"), "bottom-left");
+        assert!(freeze_screen_from_settings_json("{}"));
+        assert_eq!(capture_delay_ms_from_settings_json("{}"), 0);
+
+        let custom = r#"{
+            "shotSettings": {
+                "overlayDisplayId": "capture-42",
+                "overlayCorner": "top-right",
+                "freezeScreenOnCapture": false,
+                "captureDelayMs": 2500
+            }
+        }"#;
+        assert_eq!(overlay_display_id_from_settings_json(custom), "capture-42");
+        assert_eq!(overlay_corner_from_settings_json(custom), "top-right");
+        assert!(!freeze_screen_from_settings_json(custom));
+        assert_eq!(capture_delay_ms_from_settings_json(custom), 2500);
+
+        let clamped = r#"{ "shotSettings": { "captureDelayMs": 999999 } }"#;
+        assert_eq!(capture_delay_ms_from_settings_json(clamped), 10_000);
     }
 
     #[test]
