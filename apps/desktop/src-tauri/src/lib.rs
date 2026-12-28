@@ -1009,6 +1009,23 @@ fn flush_capture_compositor() {
     thread::sleep(Duration::from_millis(24));
 }
 
+fn hide_window_native(window: &tauri::WebviewWindow) {
+    let _ = window.hide();
+    #[cfg(target_os = "windows")]
+    if let Ok(hwnd) = window.hwnd() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+        unsafe {
+            let _ = ShowWindow(hwnd.0 as _, SW_HIDE);
+        }
+    }
+}
+
+fn hide_overlay_window(window: &tauri::WebviewWindow) {
+    let webview: &tauri::Webview = window.as_ref();
+    let _ = webview.hide();
+    hide_window_native(window);
+}
+
 fn hide_internal_windows_for_capture(app: &AppHandle) -> usize {
     let Ok(mut hidden_labels) = capture_hidden_windows_store().lock() else {
         return 0;
@@ -1023,7 +1040,11 @@ fn hide_internal_windows_for_capture(app: &AppHandle) -> usize {
         };
         if window.is_visible().unwrap_or(false) {
             set_window_capture_exclusion(&window, true);
-            let _ = window.hide();
+            if label == "overlay" {
+                hide_overlay_window(&window);
+            } else {
+                hide_window_native(&window);
+            }
             newly_hidden.push(label.to_string());
         }
     }
@@ -1054,6 +1075,22 @@ fn restore_internal_windows_after_capture_inner(app: &AppHandle, include_overlay
         }
         if let Some(window) = app.get_webview_window(&label) {
             set_window_capture_exclusion(&window, false);
+            if label == "overlay" || label == "editor" {
+                let webview: &tauri::Webview = window.as_ref();
+                let _ = webview.show();
+            }
+            #[cfg(target_os = "windows")]
+            if label == "overlay" {
+                if let Ok(hwnd) = window.hwnd() {
+                    use windows_sys::Win32::UI::WindowsAndMessaging::{
+                        ShowWindow, SW_SHOWNOACTIVATE,
+                    };
+                    unsafe {
+                        let _ = ShowWindow(hwnd.0 as _, SW_SHOWNOACTIVATE);
+                    }
+                    continue;
+                }
+            }
             let _ = window.show();
         }
     }
@@ -2836,6 +2873,10 @@ fn apply_overlay_window_geometry(
     show_window: bool,
 ) {
     set_window_capture_exclusion(window, false);
+    if show_window {
+        let webview: &tauri::Webview = window.as_ref();
+        let _ = webview.show();
+    }
     #[cfg(target_os = "windows")]
     if let Ok(hwnd) = window.hwnd() {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -2933,7 +2974,7 @@ fn set_overlay_presentation(
         return result;
     };
     if state == "hidden" || item_count == 0 {
-        let _ = window.hide();
+        hide_overlay_window(&window);
         if let Some(watcher) = app.try_state::<OverlayEdgeWatcher>() {
             watcher.set_disarmed(0);
         }
@@ -2942,7 +2983,7 @@ fn set_overlay_presentation(
 
     let corner = resolve_overlay_corner(&app, overlay_corner.as_deref());
     if state == "collapsed" {
-        let _ = window.hide();
+        hide_overlay_window(&window);
         let visibility_mode = settings_path(&app)
             .ok()
             .map(|path| overlay_visibility_mode_from_settings_file(&path))
@@ -2991,6 +3032,8 @@ fn set_overlay_presentation(
             );
         }
     } else {
+        let webview: &tauri::Webview = window.as_ref();
+        let _ = webview.show();
         let _ = window.set_size(Size::Logical(LogicalSize::new(width, height)));
         let _ = window.set_always_on_top(true);
         let _ = window.show();
@@ -3121,7 +3164,7 @@ fn show_overlay(
 #[tauri::command]
 fn hide_overlay(app: AppHandle) {
     if let Some(window) = app.get_webview_window("overlay") {
-        let _ = window.hide();
+        hide_overlay_window(&window);
     }
     if let Some(watcher) = app.try_state::<OverlayEdgeWatcher>() {
         watcher.set_disarmed(0);
@@ -3369,7 +3412,7 @@ fn hide_capture_overlay(app: AppHandle) {
 
 fn hide_capture_overlay_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("capture") {
-        let _ = window.hide();
+        hide_window_native(&window);
     }
     clear_frozen_capture_state(app);
 }
@@ -3539,11 +3582,11 @@ pub fn run() {
         .setup(|app| {
             for label in ["editor", "overlay", "capture"] {
                 if let Some(window) = app.get_webview_window(label) {
-                    if label == "editor" {
-                        let webview: &tauri::Webview = window.as_ref();
-                        let _ = webview.hide();
+                    if label == "editor" || label == "overlay" {
+                        hide_overlay_window(&window);
+                    } else {
+                        hide_window_native(&window);
                     }
-                    let _ = window.hide();
                 }
             }
             clear_capture_exclusion(app.handle());
