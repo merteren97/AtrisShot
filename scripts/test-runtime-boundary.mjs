@@ -439,6 +439,8 @@ assert.match(rust, /WDA_NONE/);
 assert.match(rust, /HWND_TOPMOST/);
 assert.match(rust, /struct CaptureOverlayOpeningGuard/);
 assert.match(rust, /struct OverlayEdgeWatcher/);
+assert.match(rust, /fn hide_overlay_window/);
+assert.match(rust, /ShowWindow\(hwnd\.0 as _, SW_HIDE\)/);
 assert.match(rust, /fn cursor_in_overlay_edge_zone/);
 assert.match(rust, /result-overlay-edge-reveal/);
 assert.match(rust, /result-overlay-pointer-left/);
